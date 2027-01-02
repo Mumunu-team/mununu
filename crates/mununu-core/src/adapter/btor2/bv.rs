@@ -179,6 +179,26 @@ impl Bv {
         }
     }
 
+    /// The value as a shift amount of a `width`-bit operand: itself, or `width` when it is that
+    /// large or larger (a shift by the width or more leaves only the fill).
+    pub fn saturate_to(&self, width: u32) -> u32 {
+        match self {
+            Bv::Small { bits, .. } => (*bits).min(u128::from(width)) as u32,
+            Bv::Wide { mag, .. } => u32::try_from(mag).map_or(width, |v| v.min(width)),
+        }
+    }
+
+    /// The value as a rotate amount of a `width`-bit operand: the whole value modulo `width`.
+    pub fn rem_width(&self, width: u32) -> u32 {
+        let width = width.max(1);
+        match self {
+            Bv::Small { bits, .. } => (*bits % u128::from(width)) as u32,
+            Bv::Wide { mag, .. } => (mag % width)
+                .try_into()
+                .expect("a remainder is below its u32 divisor"),
+        }
+    }
+
     /// The value as a `BigUint` magnitude (always exact).
     pub fn to_biguint(&self) -> BigUint {
         match self {
@@ -630,6 +650,31 @@ mod tests {
         fn width(&mut self) -> u32 {
             1 + (self.next() % 128) as u32 // 1..=128
         }
+    }
+
+    /// mununu#1499 — a shift or rotate amount is the whole value, however wide the amount operand:
+    /// one past 32 bits was cut to its low 32 before the rotate's modulo, and 2^32 mod 5 is 1, not
+    /// 0.
+    #[test]
+    fn x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount() {
+        for (v, by_shift, by_rotate) in [
+            (0u128, 0, 0),
+            (3, 3, 3),
+            (5, 5, 0),
+            (7, 5, 2),
+            (1 << 32, 5, 1),
+            ((1 << 100) + 3, 5, (((1u128 << 100) + 3) % 5) as u32),
+        ] {
+            for width in [128, 129, 200] {
+                let amount = Bv::from_u128_width(v, width);
+                assert_eq!(amount.saturate_to(5), by_shift, "{v} at {width} bits");
+                assert_eq!(amount.rem_width(5), by_rotate, "{v} at {width} bits");
+            }
+        }
+        let past_128 = Bv::from_biguint((BigUint::from(1u8) << 130u32) + 2u8, 140);
+        assert_eq!(past_128.saturate_to(5), 5);
+        // 2^130 = (2^4)^32 * 4, and 2^4 mod 5 is 1.
+        assert_eq!(past_128.rem_width(5), (4 + 2) % 5);
     }
 
     #[test]

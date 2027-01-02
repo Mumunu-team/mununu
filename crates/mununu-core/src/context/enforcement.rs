@@ -19,10 +19,11 @@
 use super::{Context, ContextError};
 use crate::clts::{Clts, CltsBuilder, DefaultLabelIdx, DefaultStateIdx, StateId, Transition};
 use crate::mu_calculus::{
-    Control, Environment, EvaluationOptions, Formula, Guard, ModalKind, Node, NodeId,
+    Control, Environment, EvaluationOptions, Formula, Guard, GuardNames, ModalKind, Node, NodeId,
     VariableGuard,
     ctrl_step::{Choice, not_asked_here},
     evaluate_with_options_and_automaton,
+    evaluator::resolve_guard_names,
     nnf::with_steps_written_out,
 };
 use bitvec::prelude::{BitVec, Lsb0};
@@ -76,12 +77,13 @@ impl FilteredStep {
     fn at(
         &self,
         plant: &Clts<DefaultStateIdx, DefaultLabelIdx>,
+        names: &GuardNames,
         state: StateId<DefaultStateIdx>,
         kept: &[usize],
     ) -> (bool, bool) {
-        let choice = Choice::at(state, &self.guard, plant);
+        let choice = Choice::at(state, &self.guard, plant, names);
         let environment = !choice.environment.is_empty();
-        let asks_nothing = not_asked_here(ModalKind::Box, &self.guard, state, plant).is_some()
+        let asks_nothing = not_asked_here(ModalKind::Box, &self.guard, state, names).is_some()
             || (!choice.chooses && !environment);
         let keeps_a_choice = choice
             .labels
@@ -405,6 +407,11 @@ impl Context {
             Ok(reading) => reading,
             Err(why) => return ClosedLoop::not_checked(why),
         };
+        // The names of the guards, read on the plant as the verdict read them (mununu#1507).
+        let guard_names = match resolve_guard_names(formula, plant, env) {
+            Ok(names) => names,
+            Err(e) => return ClosedLoop::not_checked(e.to_string()),
+        };
         let plant_alphabet: BTreeSet<String> = plant.alphabet().into_iter().collect();
         let shared: BTreeSet<String> = controller
             .alphabet()
@@ -556,7 +563,7 @@ impl Context {
             }
             for (step, [asks_nothing, answered]) in reading.filtered.iter().zip(&mut filtered_pairs)
             {
-                let (nothing, answers) = step.at(plant, plant_state, &kept);
+                let (nothing, answers) = step.at(plant, &guard_names, plant_state, &kept);
                 if nothing {
                     asks_nothing.push(from);
                 }
@@ -626,6 +633,20 @@ impl Context {
         };
         let count = closed.state_count();
         let mut closed_env = Environment::new(count);
+        let on_the_loop = |on_plant: &BitVec<usize, Lsb0>| {
+            let mut bits: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
+            for (state, (plant_state, _)) in pairs.iter().enumerate() {
+                if on_plant.get(plant_state.index()).is_some_and(|bit| *bit) {
+                    bits.set(state, true);
+                }
+            }
+            bits
+        };
+        // A guard without `ctrl` keeps its filters in the reading, and its names have on the loop
+        // the values they have on the plant.
+        for (name, on_plant) in guard_names.bound() {
+            closed_env = closed_env.with_predicate(name, on_the_loop(on_plant));
+        }
         for atom in atoms(formula) {
             let one = Formula::new(
                 NodeId(0),
@@ -641,13 +662,7 @@ impl Context {
                 }
                 Err(e) => return ClosedLoop::not_checked(e.to_string()),
             };
-            let mut bits: BitVec<usize, Lsb0> = BitVec::repeat(false, count);
-            for (state, (plant_state, _)) in pairs.iter().enumerate() {
-                if on_plant.get(plant_state.index()).is_some_and(|bit| *bit) {
-                    bits.set(state, true);
-                }
-            }
-            closed_env = closed_env.with_predicate(atom, bits);
+            closed_env = closed_env.with_predicate(atom, on_the_loop(&on_plant));
         }
         let at = |states: &[StateId<DefaultStateIdx>]| {
             let mut bits: BitVec<usize, Lsb0> = BitVec::repeat(false, count);

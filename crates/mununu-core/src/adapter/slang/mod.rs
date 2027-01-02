@@ -32,6 +32,7 @@ pub mod expr_ir;
 pub mod extract;
 pub mod prim_stubs;
 pub(crate) mod report_consistency;
+pub(crate) mod tick_rows;
 pub mod translate;
 pub mod verify_auto;
 pub(crate) mod verify_auto_text;

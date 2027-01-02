@@ -60,7 +60,9 @@ cube state space + transition relation, independent of the abstraction itself:
   `--max-iterations 0` = single-shot). **Current scope (R-F5.5a/b/c):** simple
   `[NAME:]REG == VALUE` equalities + non-derived `--sidecar` `compound_predicates` (`cnt >= 2`,
   relational), and the `[]`/`<>` fragment including modalities guarded by
-  `req_cur`/`forb_cur`/`req_next`/`forb_next` state predicates (R-F5.5c). Label,
+  `req_cur`/`forb_cur`/`req_next`/`forb_next` state predicates (R-F5.5c). A guard takes a
+  predicate by its name, so give it one: `--predicate "q:q == 1"`, then `[(req_next = {q})] φ`;
+  a name that is no predicate of the run is refused, on both engines. Label,
   controllability (`ctrl`), and step-bounded (`steps`) guards remain out-of-fragment over a
   predicate cube (an honest error — see `cube_modality_soundness_warnings`).
   Derived/combinational predicates and the Clts-only optimisations (failure-subgame

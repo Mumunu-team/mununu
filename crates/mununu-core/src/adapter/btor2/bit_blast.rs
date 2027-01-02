@@ -5330,8 +5330,9 @@ fn output_port_nids(surface_names: &[String], file: &Btor2File) -> Vec<(Nid, Str
 /// `(value nid, name)` per signal, in the order the properties name them.
 ///
 /// Left out, so the atom stays unbound and the property is refused: a name wider than one bit
-/// (the split carries one bit per signal), and an `output` line that reads its signal negated
-/// (the step reads the signal's value, not the line's).
+/// (the split carries one bit per signal). An `output` line that reads its signal negated does
+/// not reach here as one: the parser makes it a named `not`, a net like any other
+/// (mununu#1458).
 fn property_read_bit_nids(
     property_seeds: &[(String, Vec<String>)],
     file: &Btor2File,
@@ -6731,6 +6732,16 @@ fn encode_state(env: &Env, state_meta: &[StateMeta], cells: &CellEnumeration) ->
     cells.encode(&values)
 }
 
+/// An operand's value among `values` (a result of [`known_values_given`]): the node's, inverted
+/// bit by bit when the operand is written negated.
+pub(crate) fn operand_among(
+    values: &std::collections::HashMap<Nid, Bv>,
+    op: Operand,
+) -> Option<Bv> {
+    let v = values.get(&op.nid())?;
+    Some(if op.is_negated() { v.not() } else { v.clone() })
+}
+
 fn read_operand(env: &Env, op: Operand) -> Option<Bv> {
     let v = env.values.get(&op.nid())?;
     if op.is_negated() {
@@ -6777,6 +6788,22 @@ pub(crate) fn known_values(
     inputs: &std::collections::HashMap<Nid, Bv>,
     honor_init: bool,
 ) -> std::collections::HashMap<Nid, Bv> {
+    known_values_given(file, &std::collections::HashMap::new(), inputs, honor_init)
+}
+
+/// [`known_values`] with some state cells given too (`states`: the cells a path shows at one
+/// of its cycles). A state cell not given is read as [`known_values`] reads every one: its
+/// `init` value under `honor_init`, unknown otherwise.
+///
+/// SOUNDNESS: the same rule, so a node has a value only when the given cells and inputs fix
+/// it whatever the others hold. Pinned by `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`
+/// (`adapter/btor2/trace_signals.rs`).
+pub(crate) fn known_values_given(
+    file: &Btor2File,
+    states: &std::collections::HashMap<Nid, Bv>,
+    inputs: &std::collections::HashMap<Nid, Bv>,
+    honor_init: bool,
+) -> std::collections::HashMap<Nid, Bv> {
     let init_of: std::collections::HashMap<Nid, Operand> = file
         .lines
         .iter()
@@ -6799,10 +6826,16 @@ pub(crate) fn known_values(
         let value = match &line.node {
             Node::Const { .. } => continue,
             Node::Input { .. } => inputs.get(&line.nid).cloned(),
-            Node::State { .. } if inputs.contains_key(&line.nid) => inputs.get(&line.nid).cloned(),
-            Node::State { .. } if honor_init => init_of
+            Node::State { .. } => states
                 .get(&line.nid)
-                .and_then(|op| read_operand(&env, *op)),
+                .or_else(|| inputs.get(&line.nid))
+                .cloned()
+                .or_else(|| {
+                    honor_init
+                        .then(|| init_of.get(&line.nid))
+                        .flatten()
+                        .and_then(|op| read_operand(&env, *op))
+                }),
             Node::Op {
                 op: Op::Ite, args, ..
             } => match args.as_slice() {
@@ -7006,20 +7039,8 @@ fn eval_op(
     // shift, and for a non-power-of-two width it dropped bits of an in-range amount (`3 & 4 == 0`
     // on a 5-bit operand) — the simulator disagreed with the exact engine's `barrel_shift`.
     // Rol/Ror take the amount `% width`.
-    let shl_amount = |a: &Bv, b: &Bv| -> u32 {
-        let w = a.width();
-        if b.width() <= 128 {
-            b.low128().min(u128::from(w)) as u32
-        } else if b
-            .ugte(&Bv::from_u128_width(u128::from(w), b.width()))
-            .is_zero()
-        {
-            b.low128() as u32
-        } else {
-            w
-        }
-    };
-    let rot_amount = |a: &Bv, b: &Bv| (b.low128() as u32) % a.width().max(1);
+    let shl_amount = |a: &Bv, b: &Bv| b.saturate_to(a.width());
+    let rot_amount = |a: &Bv, b: &Bv| b.rem_width(a.width());
 
     match op {
         Op::Not => Ok(read(0)?.not()),
@@ -12488,8 +12509,9 @@ mod tests {
 
     // mununu#1400 — which names a property reads are given a value by the lift. One name per
     // kind of thing a BTOR2 file names: a 1-bit output (the state alone; reading an input), a
-    // 1-bit named net, a 2-bit output, an output line that reads its signal negated, the
-    // register, an input, and a name the file does not have.
+    // 1-bit named net, a 2-bit output, an output line that reads its signal negated (the
+    // parser makes it a named `not`, so it is a 1-bit net: mununu#1458), the register, an
+    // input, and a name the file does not have.
     #[test]
     fn x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number() {
         let src = "1 sort bitvec 1\n2 input 1 clk_i\n3 input 1 en_i\n4 input 1 rst_ni\n\
@@ -12532,7 +12554,24 @@ mod tests {
         assert_eq!(values_of(&ctxdsl, "hit_o"), set(&["0", "1"]));
         assert_eq!(values_of(&ctxdsl, "both_w"), set(&["0", "1"]));
         assert_eq!(values_of(&ctxdsl, "cnt"), set(&["0", "1", "2", "3"]));
-        for not_surfaced in ["cnt_o", "miss_o", "en_i", "absent"] {
+        // The inverted output has its own value, the opposite of `hit_o` in every state.
+        assert_eq!(values_of(&ctxdsl, "miss_o"), set(&["0", "1"]));
+        let mut blocks = 0;
+        for block in ctxdsl.split(" state s").skip(1) {
+            let bit = |name: &str| {
+                let key = format!("{name} = ");
+                block
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(&key))
+                    .map(|v| v.trim_end_matches(';').to_string())
+            };
+            if let (Some(hit), Some(miss)) = (bit("hit_o"), bit("miss_o")) {
+                assert_ne!(hit, miss, "{block}");
+                blocks += 1;
+            }
+        }
+        assert_eq!(blocks, 5, "{ctxdsl}");
+        for not_surfaced in ["cnt_o", "en_i", "absent"] {
             assert_eq!(
                 values_of(&ctxdsl, not_surfaced),
                 set(&[]),

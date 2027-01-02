@@ -20,6 +20,10 @@
 //!
 //! See `.claude/plans/verification-execution-planner.md` + `.claude/plans/cost-annotated-plan-telemetry.md`.
 
+// A crash is a defect of the class (docs/policies/failure-paths.md): no module under here unwraps
+// outside its tests. An `expect` names the invariant the code itself set up.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use crate::adapter::slang::verify_auto::{
     AutoVerifyReport, BottomReason, NoteLevel, PortfolioMode, PreparedModel, VerificationNote,
     VerifyAutoOptions, VerifyOutcome, merge_portfolio_reports, outcome_definite, replan_merged,
@@ -155,9 +159,12 @@ pub(crate) fn plan(prepared: Option<&PreparedModel>, opts: &VerifyAutoOptions) -
     // deciding engine + why for each property (the decision table). Empty when no model is supplied
     // (the plan unit-tests build the ladder alone). This is what `execute` attaches as telemetry —
     // and, since mununu#543 (W1), what ORDERS the ladder.
-    let (rationale, misses) = prepared
+    let (mut rationale, misses) = prepared
         .map(|m| annotate_routing_explained(&m.btor2, &m.properties()))
         .unwrap_or_default();
+    if opts.rescue_bottom_safety && prepared.is_some_and(PreparedModel::has_a_tick_per_clock) {
+        route_ticked_safety_to_the_portfolio(&mut rationale);
+    }
     let (ops, mode) = match opts.portfolio {
         Some(mode) => (ladder_ordered_by_prediction(&rationale), mode),
         None => (
@@ -174,6 +181,22 @@ pub(crate) fn plan(prepared: Option<&PreparedModel>, opts: &VerifyAutoOptions) -
         mode,
         rationale,
         misses,
+    }
+}
+
+/// mununu#1487 — with a free tick per clock a safety row goes to the reachability portfolio first
+/// (`verify_auto::safety_row_by_the_portfolio`), whatever its cone's width: the rationale says so.
+fn route_ticked_safety_to_the_portfolio(rationale: &mut [RoutingRationale]) {
+    for r in rationale
+        .iter_mut()
+        .filter(|r| r.class == crate::mu_calculus::PropertyClass::Safety)
+    {
+        r.predicted_engine = "reach-portfolio";
+        r.why = format!(
+            "safety/reachability, cone {}b, each clock ticks on its own → the reachability \
+             portfolio (native BMC / IC3 members) is asked before the selected engine",
+            r.cone_bits
+        );
     }
 }
 
@@ -868,6 +891,29 @@ mod tests {
             exact_symbolic: exact,
             ..Default::default()
         }
+    }
+
+    /// mununu#1487 — on a model with a tick per clock the rationale of a safety row names the
+    /// portfolio that is asked first; every other row keeps its own.
+    #[test]
+    fn x1487_a_ticked_safety_row_is_routed_to_the_portfolio() {
+        use crate::mu_calculus::PropertyClass;
+        let row = |class| RoutingRationale {
+            property: "p".into(),
+            class,
+            cone_bits: 8,
+            cap: 40,
+            diameter_log2: None,
+            predicted_engine: "exact-symbolic",
+            why: "as computed".into(),
+            shape: Default::default(),
+        };
+        let mut rows = [row(PropertyClass::Safety), row(PropertyClass::Liveness)];
+        route_ticked_safety_to_the_portfolio(&mut rows);
+        assert_eq!(rows[0].predicted_engine, "reach-portfolio");
+        assert!(rows[0].why.contains("each clock ticks on its own"));
+        assert_eq!(rows[1].predicted_engine, "exact-symbolic");
+        assert_eq!(rows[1].why, "as computed");
     }
 
     /// mununu#543 W1 — the ladder is ordered by the planner's own per-property prediction.
@@ -1696,6 +1742,21 @@ mod tests {
             "and must NOT claim the engine decides definitely — the comparison it rests on is \
              `127 <= 127`, true by construction: {why}"
         );
+    }
+
+    /// mununu#966 — a cone exactly as wide as the cap is in the cap, for the routing and for the
+    /// estimate; one bit more is over it.
+    #[test]
+    fn a_cone_as_wide_as_the_cap_is_in_the_cap() {
+        use crate::mu_calculus::PropertyClass as C;
+        for class in [C::Safety, C::Reachability, C::Liveness, C::Mixed] {
+            assert_eq!(predict_engine(class, 192, 192, None).0, "exact-symbolic");
+            // A mixed property is routed to the exact engine whatever its width.
+            let over = predict_engine(class, 193, 192, None).0;
+            assert_eq!(over == "exact-symbolic", class == C::Mixed, "{class:?}");
+            let estimate = j2_row(class, 192, None, super::ShapeFacts::default()).estimate();
+            assert_eq!(estimate.time_band, super::TimeBand::Seconds, "{class:?}");
+        }
     }
 
     /// mununu#941 — each of the three causes of a missing estimate is named.

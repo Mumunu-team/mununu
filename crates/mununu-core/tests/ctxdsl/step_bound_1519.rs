@@ -325,7 +325,7 @@ fn x1519_the_parity_game_reads_the_step_bound() {
                         ] {
                             let f = parser::parse(&text).unwrap();
                             let expected = evaluate(&f, &m.clts, &m.env).unwrap()[0];
-                            let game = build_parity_game(&f, &m.clts, &m.env);
+                            let game = build_parity_game(&f, &m.clts, &m.env).expect("a game");
                             let root = game.position_idx[&Position {
                                 state: 0,
                                 node: game.formula.root(),

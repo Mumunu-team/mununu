@@ -1225,7 +1225,6 @@ version = "0.5.12"
 dependencies = [
  "clap",
  "mununu-core",
- "regex",
  "serde",
  "serde_json",
 ]

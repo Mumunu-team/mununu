@@ -436,8 +436,8 @@ impl<'a> Lexer<'a> {
             '"' => {
                 self.advance();
                 let mut s = String::new();
-                while self.peek_char().is_some_and(|c| c != '"') {
-                    let ch = self.advance().unwrap();
+                while let Some(ch) = self.peek_char().filter(|c| *c != '"') {
+                    self.advance();
                     if ch == '\\' {
                         if let Some(esc) = self.advance() {
                             match esc {
@@ -467,29 +467,31 @@ impl<'a> Lexer<'a> {
             _ if c.is_ascii_digit() => {
                 let mut num = String::new();
                 if c == '0' {
-                    num.push(self.advance().unwrap());
-                    if self.peek_char() == Some('x') || self.peek_char() == Some('X') {
-                        num.push(self.advance().unwrap());
-                        while self.peek_char().is_some_and(|c| c.is_ascii_hexdigit()) {
-                            num.push(self.advance().unwrap());
+                    self.advance();
+                    if let Some(x) = self.peek_char().filter(|c| matches!(c, 'x' | 'X')) {
+                        self.advance();
+                        while let Some(d) = self.peek_char().filter(char::is_ascii_hexdigit) {
+                            self.advance();
+                            num.push(d);
                         }
-                        return Ok(Token::IntLit(
-                            i64::from_str_radix(&num[2..], 16).unwrap_or(0),
-                        ));
+                        return self.int_literal(&format!("0{x}{num}"), &num, 16);
                     }
+                    num.push(c);
                 }
-                while self.peek_char().is_some_and(|c| c.is_ascii_digit()) {
-                    num.push(self.advance().unwrap());
+                while let Some(d) = self.peek_char().filter(char::is_ascii_digit) {
+                    self.advance();
+                    num.push(d);
                 }
-                Ok(Token::IntLit(num.parse().unwrap_or(0)))
+                self.int_literal(&num, &num, 10)
             }
             _ if c.is_alphabetic() || c == '_' => {
                 let mut ident = String::new();
-                while self
+                while let Some(ch) = self
                     .peek_char()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    .filter(|c| c.is_alphanumeric() || *c == '_')
                 {
-                    ident.push(self.advance().unwrap());
+                    self.advance();
+                    ident.push(ch);
                 }
                 Ok(match ident.as_str() {
                     "active" => Token::Active,
@@ -536,6 +538,22 @@ impl<'a> Lexer<'a> {
                 self.advance();
                 Err(self.err(&format!("Unexpected character '{c}'")))
             }
+        }
+    }
+
+    /// The value of `digits` in base `radix`, or an error naming the literal as `written`. It
+    /// read as 0 when it did not parse, so a constant too large for 64 bits verified another
+    /// program (mununu#966).
+    fn int_literal(&self, written: &str, digits: &str, radix: u32) -> Result<Token, AdapterError> {
+        match i64::from_str_radix(digits, radix) {
+            Ok(n) => Ok(Token::IntLit(n)),
+            Err(_) if digits.is_empty() => {
+                Err(self.err(&format!("`{written}` has no digits after the base")))
+            }
+            Err(_) => Err(self.err(&format!(
+                "the integer `{written}` is too large: the largest value read is {}",
+                i64::MAX
+            ))),
         }
     }
 
@@ -1485,6 +1503,32 @@ impl<'a> PromelaParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#966 — a literal that does not parse is refused by name; it was read as 0.
+    #[test]
+    fn x966_an_integer_that_does_not_fit_is_refused_not_read_as_zero() {
+        let first = |src: &str| Lexer::new(src).next_token();
+        for (src, want) in [
+            ("0", 0),
+            ("007", 7),
+            ("0x1F", 31),
+            ("0Xff", 255),
+            ("9223372036854775807", i64::MAX),
+        ] {
+            assert!(
+                matches!(first(src), Ok(Token::IntLit(n)) if n == want),
+                "{src}"
+            );
+        }
+        for src in ["9223372036854775808", "0x8000000000000000", "0x"] {
+            let e = first(src).expect_err(src);
+            assert!(
+                e.message.contains(&format!("`{src}`")),
+                "{src}: {}",
+                e.message
+            );
+        }
+    }
 
     #[test]
     fn parse_peterson() {

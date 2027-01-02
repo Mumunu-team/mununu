@@ -1019,12 +1019,14 @@ pub fn declared_resets_that_load_nothing(
 
 /// Whether the register `name` is one mununu added to the model for its properties: the
 /// monitor of the assumptions (`mununu_…`, [`crate::adapter::btor2::assume_monitor`]) and the
-/// `$past` copies (`x__past`, `x__past3`, [`crate::adapter::btor2::shadow`]).
+/// `$past` copies (`x__past`, `x__past3`, [`crate::adapter::btor2::shadow`]), which carry the
+/// clock's name on a model with one tick per clock (`x__past$clk_a`, mununu#1487).
 pub(crate) fn added_for_the_properties(name: &str) -> bool {
     name.starts_with("mununu_")
-        || name
-            .trim_end_matches(|c: char| c.is_ascii_digit())
-            .ends_with("__past")
+        || name.rsplit_once("__past").is_some_and(|(_, rest)| {
+            let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            rest.is_empty() || rest.starts_with('$')
+        })
 }
 
 /// The kind of [`declared_reset_loads_nothing_note`].
@@ -1747,7 +1749,7 @@ impl FrozenByTies {
     // `x1478_x1486_a_mode_pin_and_a_divider_past_the_bound_keep_both_readings`.
     pub fn read_by(&self, atoms: &[String]) -> Option<HeldInReset> {
         let cone = self.registers_in_cone(atoms);
-        let frontier = crate::adapter::btor2::dep_graph::frontier_state_nids(&self.file, atoms);
+        let frontier = self.design_registers_read(atoms);
         let held = |tie: &TieFacts, frozen: Vec<Nid>, through: &[Nid]| HeldInReset {
             tie: tie.label.clone(),
             registers: self.names(&frozen),
@@ -1885,10 +1887,53 @@ impl FrozenByTies {
     }
 
     fn registers_in_cone(&self, atoms: &[String]) -> HashSet<Nid> {
+        let latches = self.row_latches();
         crate::adapter::btor2::dep_graph::cone_leaf_nids(&self.file, atoms)
             .into_iter()
-            .filter(|n| self.at_tie.contains_key(n))
+            .filter(|n| self.at_tie.contains_key(n) && !latches.contains(n))
             .collect()
+    }
+
+    /// The history of a property compiled on its clock (mununu#1487,
+    /// [`crate::adapter::btor2::tick_model::is_row_latch`]): cells of the model that are no
+    /// register of the design, so no evidence of what a tie does to it, and no name for a note.
+    fn row_latches(&self) -> HashSet<Nid> {
+        parser::canonical_register_names(&self.file)
+            .into_iter()
+            .filter(|(_, name)| crate::adapter::btor2::tick_model::is_row_latch(name))
+            .map(|(nid, _)| nid)
+            .collect()
+    }
+
+    /// The registers the atoms read with no other register in between, reading through the
+    /// latches of [`Self::row_latches`].
+    fn design_registers_read(&self, atoms: &[String]) -> HashSet<Nid> {
+        let read = crate::adapter::btor2::dep_graph::frontier_state_nids(&self.file, atoms);
+        let latches = self.row_latches();
+        if latches.is_empty() {
+            return read;
+        }
+        let next: HashMap<Nid, Nid> = Sim::new(&self.file)
+            .cells
+            .iter()
+            .filter_map(|c| Some((c.nid, c.next?.nid())))
+            .collect();
+        let (mut out, mut seen) = (HashSet::new(), HashSet::new());
+        let mut work: Vec<Nid> = read.into_iter().collect();
+        while let Some(nid) = work.pop() {
+            if !seen.insert(nid) {
+                continue;
+            }
+            match self.file.lookup(nid).map(|l| &l.node) {
+                Some(Node::State { .. }) if latches.contains(&nid) => work.extend(next.get(&nid)),
+                Some(Node::State { .. }) => {
+                    out.insert(nid);
+                }
+                Some(Node::Op { args, .. }) => work.extend(args.iter().map(|a| a.nid())),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// mununu#1431 — the first tie that is no declared reset (`declared`, by name) and that

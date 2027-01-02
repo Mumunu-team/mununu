@@ -115,6 +115,43 @@ pub const BUILD_DEADLINE: &str = "aig: the member's deadline expired";
 /// way (mununu#1243).
 pub const DEADLINE_REACHED: &str = "deadline reached";
 
+/// The deadline and the cancellation of one bit-level SAT search ([`super::sat_bmc`],
+/// [`super::ic3`]), polled between queries and, as the solver's terminate callback, inside one.
+#[derive(Clone)]
+pub(super) struct Stop {
+    pub(super) deadline: Option<Instant>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Stop {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn halted(&self) -> bool {
+        self.cancelled() || self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Why the search stopped: `otherwise` when neither the deadline nor a cancellation did it.
+    pub(super) fn reason(&self, otherwise: &str) -> String {
+        if self.cancelled() {
+            "cancelled".to_string()
+        } else if self.halted() {
+            DEADLINE_REACHED.to_string()
+        } else {
+            otherwise.to_string()
+        }
+    }
+}
+
+impl cadical::Callbacks for Stop {
+    fn terminate(&mut self) -> bool {
+        self.halted()
+    }
+}
+
 impl std::fmt::Display for BuildStop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -403,6 +440,9 @@ impl Aig {
     }
 
     // ---- word-level gadgets (LSB first) ----
+    //
+    // SOUNDNESS: exact, neither direction. A gadget reads a missing high bit of `b` as 0, which is
+    // the operand's value; every BTOR2 operator that reaches one has operands of one width.
 
     /// `a + b + cin`, truncated to `a.len()` bits, and the carry out.
     pub fn add(&mut self, a: &[Lit], b: &[Lit], cin: Lit) -> (Vec<Lit>, Lit) {
@@ -1063,6 +1103,8 @@ impl AigModel {
                         states[i].init = Some(v);
                     }
                 }
+                // SOUNDNESS: the fallbacks below are unreachable. The parser refuses a `bad` or a
+                // `constraint` whose operand is not 1 bit wide, so `resolve` returns one literal.
                 Node::Bad { signal } => {
                     bads.push(
                         backend

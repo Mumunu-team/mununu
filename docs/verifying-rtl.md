@@ -84,14 +84,15 @@ mununu btor2 verify-liveness --fairness design.btor2 \
     --fairness "fair_1 == 1" --fairness "fair_2 == 1"
 ```
 
-### The proof fallback: k-liveness after l2s (Track V, 2026-11)
+### The proof step: k-liveness before and after l2s (Track V, 2026-11; mununu#1211)
 
-> Source of truth: [`response_kliveness`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L619) · [`emit_response_kliveness_monitor`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L124) · [`kliveness_ladder`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L339) · [`member_notes`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L579) — surface: CLI+API (`btor2 verify-liveness` in all three forms, `sv verify-liveness`, `POST /api/v1/btor2/verify-liveness`, `POST /api/v1/sv/verify-liveness`)
+> Source of truth: [`response_kliveness`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L768) · [`kliveness_before_l2s`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L573) · [`emit_response_kliveness_monitor`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L124) · [`kliveness_ladder`](../crates/mununu-core/src/adapter/btor2/kliveness_monitor.rs#L339) · [`member_notes`](../crates/mununu-core/src/adapter/liveness_rescue.rs#L728) — surface: CLI+API (`btor2 verify-liveness` in all three forms, `sv verify-liveness`, `POST /api/v1/btor2/verify-liveness`, `POST /api/v1/sv/verify-liveness`)
 
 l2s is complete but its proofs are hard: the safety checker has to find an invariant over the
-design and a shadow copy of it. When l2s leaves a response row **undecided**, every verb above now
-tries a second, proof-only method before reporting `unknown`. It is the k-liveness bound of the
-justice verb's `kliveness` rung, applied to the response shape:
+design and a shadow copy of it. Every verb above also has a second, proof-only method: the
+k-liveness bound of the justice verb's `kliveness` rung, applied to the response shape. It runs
+twice: its first three bounds (`k = 1, 3, 15`) **before** l2s, under a limit of 3 s, and the rest
+of its ladder **after** l2s when l2s leaves the row undecided.
 
 - **The monitor** is the Büchi automaton for the violation `F(request ∧ G ¬grant)`. A fresh
   input picks ("commits to") one request. The commitment dies for good the first time a grant
@@ -104,10 +105,18 @@ justice verb's `kliveness` rung, applied to the response shape:
   request ungranted forever: the property holds on the concrete design. A bound that is reachable
   is a long-pending request, not a counterexample, so this method never reports `violated`; the
   lasso side stays with l2s.
-- **Only on an undecided row.** A row l2s decides never reaches it, so its verdict and time are
-  unchanged. An undecided row pays at most the ladder: each width runs under the members' 60 s
-  cap, and the ladder stops at the first width no member decides.
-- **The report.** A proof reads `"decided_by": ["kliveness", "k=15", "ric3"]`. An undecided row
+- **Before l2s, three bounds in at most 3 s** (mununu#1211). A bound proved there is the row's
+  verdict and l2s does not run: a design whose request reads a wide datapath register used to
+  wait out l2s's 60 s member budgets before a proof that takes a second or two. A bound found
+  reachable there is not tried again later. On a violated row this step costs under a second
+  before l2s finds the lasso. The 3 s is a limit of mununu's own, not a setting. Without rIC3
+  and Pono the step proves little (native k-induction alone left `k = 3` undecided on the
+  smallest test design) and l2s decides as before.
+- **After l2s, the rest of the ladder, only on an undecided row.** Each width runs under the
+  members' 60 s cap, and the ladder stops at the first width no member decides.
+- **The report.** A proof reads `"decided_by": ["kliveness", "k=15", "ric3"]`, whichever of the
+  two steps found it; a holding row l2s would also have proved now usually names k-liveness,
+  because the early step got there first. An undecided row
   now carries `notes`: each member's refusal or budget abstention, and the k-liveness note
   (which bounds it tried, `k=… reachable` / `k=… undecided`). Before this change the response verbs
   reported only `decided_by`, so an undecided row looked the same whether every member refused the
@@ -119,20 +128,20 @@ planner-wiring step, measured separately.
 **Where the fallback adds reach** (mununu#1145). The wall-class matrix carries a response family,
 `response_fallback_marginal_reach` in `crates/mununu-core/tests/wall_class_matrix.rs`: a timed
 handshake (`AG(pending == 1 -> AF ack == 1)`, acknowledged `n` cycles after the request), alone or
-with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-30 on `eb5d2ffb` plus
-the change of mununu#1210, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
+with a 32-bit register `acc` beside it, and three columns. Measured 2026-12-31 on `23249674` plus
+the change of mununu#1211, debug build in `mununu-sva`; `H` holds, `V` violated, `⊥` undecided:
 
 | row | what it is | oracle | l2s alone | fallback alone | shipped |
 |---|---|---|---|---|---|
-| `hs_n10` | the handshake, `n = 10` | holds | H 2 s | H `k=15` 1 s | H 1 s |
-| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H 61 s** |
+| `hs_n10` | the handshake, `n = 10` | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_add32_n10` | an adder over a free input beside it | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_midsq32_n10` | a mid-square multiplier beside it | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_gated_midsq32_n10` | the request is taken only while `acc[0]` is set | holds | ⊥ 61 s | H `k=15` 2 s | **H `k=15` 2 s** |
 | `hs_midsq32_n200` | `n = 200` beside the multiplier | holds | ⊥ 60 s | ⊥ 61 s | ⊥ 121 s |
-| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 57 s | V 0 s |
-| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 0 s |
-| `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H 1 s |
-| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H 1 s |
+| `hs_stall_n10` | the counter advances only on a free `go` | violated | V 0 s | ⊥ 58 s | V 1 s |
+| `hs_stall_midsq32_n10` | the same beside the multiplier | violated | V 0 s | ⊥ 64 s | V 1 s |
+| `hs_stall_fair_n10` | the same under `GF go == 1` | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
+| `hs_stall_fair_midsq32_n10` | the same beside the multiplier | holds | H 1 s | H `k=15` 1 s | H `k=15` 1 s |
 
 How to read it:
 
@@ -143,18 +152,22 @@ How to read it:
   violated one was `unknown` on the verb, because the loop it accepted also had to repeat `acc`.
 - **The fallback proves one row l2s leaves undecided** (bold): on `hs_gated_midsq32_n10` the
   multiplier is in the cone, so that row is the fallback's own reach.
-- **A proof by the fallback costs l2s's budgets first**: about a minute before a proof that takes
-  one or two seconds (mununu#1211).
+- **That proof no longer waits for l2s** (mununu#1211): `k = 15` is one of the three bounds tried
+  first, so the row answers in 2 s where it took 61 s. With the bounds measured one by one
+  (`response_early_ladder_cost_1211`, the same file), the three early bounds take 0.6–0.7 s on a
+  violated row and 0.8 s on the row that stays undecided.
 - **One row stays undecided.** With `n = 200` the ladder shows `k=15` reachable and no member
   decides `k=255`, and l2s does not close its proof in its budgets.
-- **On a violated row the fallback only spends time**: it climbs every width. The shipped order
-  never runs it there when l2s finds the lasso.
+- **On a violated row the ladder only spends time**: run alone it climbs every width for about a
+  minute. The shipped order runs its first three bounds there (under a second) and then l2s, which
+  finds the lasso.
 
 engine: l2s monitor decided as `bad`-reachability by the full reach portfolio (exact ROBDD,
 native BMC / k-induction, interpolation, owned SAT BMC and IC3, btormc, Pono, rIC3; subprocess
 members at 60 s), role: complete decider. Fallback: the commit-and-count monitor decided by rIC3
 in its portfolio mode, Pono `ic3bits` or native k-induction, widths 1 to 16 bits, role: HOLDS-only
-decider. Every fallback proof in the table was rIC3's.
+decider; its first three widths run before l2s under 3 s. Every k-liveness proof in the table was
+rIC3's.
 
 ### `btor2 verify-recoverability` — recoverability `AG EF good`
 
@@ -730,6 +743,55 @@ named through a bound checker's port (`u_x_sva.state_q`) shows the design's name
 flattened netlist has that net on the same bits; and the clock, which the model steps implicitly, is
 not listed among the inputs.
 
+### A counterexample shows the signals the property reads (mununu#1369)
+
+> Source of truth: [`TraceNames::attach_signals`](../crates/mununu-core/src/trace.rs#L323) — surface: (CLI+API), every counterexample of `sv verify-auto` and its route
+
+A step's `state` and `inputs` are the model's registers and free inputs. A property may read a name
+that is neither: an output of combinational logic (`assign y = q + d`), or a register behind an
+asynchronous reset the run did not declare, which the model holds as `b = clr_n ? <register> : 0`.
+Each step lists such a signal under **`signals`**, with the value the model gives it at that step
+from the step's own registers and inputs. Only the names the row's property reads are listed.
+
+```text
+  [assert] two_resets_sva_0: VIOLATED (1 cell(s))
+        formula: nu X. (((!(((armed && clr_n__past) && (!(clr_n)))) || (b == 3))) && [] X)
+        counterexample (reset -> violation):
+          [0] armed=0, state_11=0
+              in: clr_n=1
+              signals: b=0
+          [1] armed=1, state_11=3
+              in: clr_n=0
+              signals: b=0
+```
+
+`state_11` is the register behind `b`: the design gives that cell no name of its own (its name is
+on the mux of `clr_n`), so the path lists it under the model's name, `state_<node id>`
+(mununu#1459). Every producer of a path lists such a cell, so a violation that depends on its start
+value shows the value: on `assert property (@(posedge clk) b != 4'd5)` the path is
+`[0] armed=0, state_11=5`, `signals: b=5`. At cycle 1 above `clr_n` is low and `b` is 0 whatever the
+register holds.
+
+A signal has a value at a step only when the step's listed values fix it. Where they do not (it
+reads a memory, or a cell the path does not list), the step has no entry for it and the trace's
+**`signal_gaps`** says so: `{signal, from, through, reason}`, one entry per run of steps. A path
+written as runs carries the signals as cells of role `"signals"`.
+
+**Who else reads the signals (mununu#1460).** The witness of `sv verify-recoverability` and
+`btor2 verify-recoverability` lists the signals its target reads, the same way. `verify-liveness`
+returns a verdict and no path, so it has nothing to list them on. The Verilator replay compares
+them with the simulator: at each step it puts the step's inputs on the ports, lets the design
+settle, reads each signal and compares it with the trace, then ticks the clock. The failing
+cycle's inputs are driven before the last edge too, so an assertion that reads an input there
+(`q == 2 |-> q + d != 9`) fails under Verilator as it does in the model. `replay.gtkw` lists them
+under "signals the property reads". When the model takes one step per clock period (a property
+clocked on both edges) the signals are not compared, and the bench's `skipped` list says so.
+
+The replay leaves a cell under the model's name out of the comparison and says so. When the
+property reads the design's name for it (`b` above), the bench writes the register's start value
+from the signal at step 0, so the simulator starts where the trace starts (mununu#1475); a
+register with no name that the property does not read is not written.
+
 **Each violated row's path search runs under a slice of its own (mununu#1257).** The verdicts are
 fixed before the search starts, so the search of one row takes at most the rescue slice
 (`MUNUNU_RESCUE_SLICE_MS`, 60 s by default; `0` leaves the run's budget alone to bound it) and
@@ -788,7 +850,7 @@ written as before, one object per step in `steps`. A longer one is written whole
 and says so with **`encoding: "runs"`**:
 
 - `steps` is empty, and **`runs`** has one entry per cell — `register`, `role` (`"state"`,
-  `"inputs"` or `"monitor"`: where a step would list it), `bits`, and its `runs` over the path.
+  `"inputs"`, `"monitor"` or `"signals"`: where a step would list it), `bits`, and its `runs` over the path.
 - A run is `{from, through, value, hex}`: the cell holds that value from step `from` to step
   `through`, inclusive. With **`stride`**, the cell counts: its value at step `from + k` is
   `value + k × stride` modulo 2^`bits` (a down-counter's stride is 2^`bits` − 1). A cell wider than
@@ -825,7 +887,9 @@ cycle from the trace, compares every design register the trace names against its
 a register under a generate loop or an instance of an instance array (`g$0.r`, `u$1.cnt` in the
 trace) through Verilator's name for that scope;
 synthetic cells (`__past` shadows, inputs-in-the-state cells, monitor latches) have no RTL
-counterpart and are listed as skipped. The clock is the first port named `clk`, `clk_i`, `clock`,
+counterpart and are listed as skipped. On a design with
+[several independent clocks](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487) the
+bench drives every one of them and raises those that tick. Otherwise the clock is the first port named `clk`, `clk_i`, `clock`,
 `i_clk`, `aclk` or `clk_sys`; `--tb-clock PORT` names another. The testbench writes names as they
 are, so each is held to what it can write: a clock (or pinned reset) that is not a port name — a
 letter or `_`, then letters, digits and `_` — means no testbench, and the row says why
@@ -880,6 +944,11 @@ row, so the transcript carries the replay instead of leaving it to the reader:
 A `mismatch` names the first disagreeing comparison (`first at cycle 3: state_q = 0x2, trace says
 0x1`); an assertion that fires on the final state is a `replay assertion:` line; everything `make`
 printed is in `DIR/<property>/replay.log`.
+
+Another assertion of the design may fail at an earlier step of the same trace. The bench goes on to
+the last step, and that failure is in the log (`result.log`, `replay.log`) above the `MATCH` line, not
+in `result.assertions`. An assertion whose action is `$fatal` does end the simulation: the row is then
+`replay: unavailable`, and the reason shows Verilator's line for it.
 
 **What a replay confirmed.** `match` says one thing: the bench made at least one comparison and no
 register disagreed with the trace. Two more things are said beside it, never left to the absence of
@@ -1366,6 +1435,10 @@ with its assertion code compiled out, which is what the shim is for.
 
 > Source of truth: [`clock_domains_with_hierarchy`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API) — every SV verb that lifts (`sv verify-auto`, `sv verify-liveness*`, `sv verify-recoverability`, `sv cegar`, `sv check-fsm`, `sv lint`, `sv cdc-lint`, `sv mutate`); API `merge_clock_domains`, reported in `notes` (`sv verify-auto`) or `lift_notes` (the other verbs)
 
+On `sv verify-auto` a design on several independent input clocks is not refused: each clock ticks on
+its own ([below](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487)). This section is
+what the other verbs do with it, and what every verb does with the other multi-clock shapes.
+
 The BTOR2 model has one implicit clock: every register steps on it. After `flatten` the lift writes
 a netlist snapshot and counts the clock domains — every distinct (clock net, edge) that a flop or
 a clocked memory port fires on. The snapshot holds every storage cell the model holds, also one
@@ -1550,7 +1623,7 @@ undriven clock was named as its driver (mununu#1180).
 
 ### Both edges of one clock: one step per clock period, `clock-both-edges` (mununu#1256)
 
-> Source of truth: [`compose_clock_cycle`](../crates/mununu-core/src/adapter/btor2/both_edges.rs#L62) · [`both_edges_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L1605) — surface: (CLI+API)
+> Source of truth: [`compose_clock_cycle`](../crates/mununu-core/src/adapter/btor2/both_edges.rs#L66) · [`both_edges_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs#L1634) — surface: (CLI+API)
 
 A design with storage cells on `posedge clk` and on `negedge clk` (written directly, or as
 `posedge clk_n` with `clk_n = ~clk`) is one clock and no crossing. Every `sv` verb that lifts the
@@ -1591,6 +1664,10 @@ What a reader of the report needs to know:
   its reset could fire in the middle of the run). The note lists the copies (`items` after the clock and the two cell counts). A
   counterexample shows them among a step's inputs, and the replay bench (`--emit-testbench`)
   raises the clock, drives them, lowers the clock and then compares.
+- **An asynchronous reset or load acts at both edges**, including the one where the register
+  only holds: a falling-edge register is cleared by a reset seen at the rising edge alone. Before
+  2027-01-01 such a reset was lost (mununu#1530). A pulse that starts and ends between two edges
+  is not in the model, as on a single-edge design.
 - **A property clocked on the falling edge is not checked.** `@(negedge clk)`, `@(edge clk)` and
   `@(clk)` sample between the two edges, which is not a state of this model. The row is listed
   with the assertions that were not checked, with the reason. The rule for every design is
@@ -1606,6 +1683,86 @@ What a reader of the report needs to know:
   BTOR2 has a comment line that says it).
 - **The lift runs yosys twice** for such a design, and the lift cache neither stores nor serves
   its model (`--merge-clock-domains` lifts the same sources to another one).
+
+### Several independent clocks: each clock ticks on its own (mununu#1487)
+
+> Source of truth: [`per_clock_lift`](../crates/mununu-core/src/adapter/yosys/mod.rs) — surface: (CLI+API) — `sv verify-auto`, `POST /api/v1/sv/verify-auto`
+
+`sv verify-auto` checks a design whose storage is on two or more independent input clocks, one edge
+of each, with no flag. At every step of the model any set of the clocks may tick, so a run of the
+model is a run of the design at some frequency ratio, phase and drift, and the reverse:
+
+- a **HOLDS** is for every relation the clocks can have;
+- a **VIOLATED** is a run of two clocks with no declared relation. If your clocks are related (one
+  divided from the other, a fixed phase), check that the ticks of the counterexample can happen.
+
+```systemverilog
+module pulse (input logic clk_a, input logic clk_b, input logic rst_n,
+              input logic send, output logic seen);
+  logic req, sent, s1, s2;
+  always_ff @(posedge clk_a or negedge rst_n)
+    if (!rst_n) begin req <= 1'b0; sent <= 1'b0; end
+    else begin req <= send; sent <= sent | send; end
+  always_ff @(posedge clk_b or negedge rst_n)
+    if (!rst_n) begin s1 <= 1'b0; s2 <= 1'b0; seen <= 1'b0; end
+    else begin s1 <= req; s2 <= s1; seen <= seen | s2; end
+  a_only_if_sent: assert property (@(posedge clk_b) disable iff (!rst_n) seen |-> sent);
+  a_pulse_arrives: assert property (@(posedge clk_a) disable iff (!rst_n) send |-> ##4 seen);
+endmodule
+```
+
+```text
+$ mununu sv verify-auto pulse.sv --reset rst_n=low
+  [assert] pulse_sva_0: HOLDS
+  [assert] pulse_sva_1: VIOLATED (cell count not computed)
+        counterexample (reset -> violation):
+          [0] req=0, s1=0, s2=0, seen=0, sent=0
+              ticks: clk_a
+              in: send=1
+          [1] req=1, s1=0, s2=0, seen=0, sent=1
+              ticks: clk_a, clk_b
+              in: send=0
+          …
+  ℹ [clocks-tick-independently] the design has 2 independent clocks (`clk_a`, `clk_b`); at every model step any set of them may tick
+```
+
+`clk_b` ticks once while `clk_a` ticks five times, so the pulse has not arrived. Under
+`--merge-clock-domains`, where both clocks tick on every step, both properties are HOLDS.
+
+What a reader of the report needs to know:
+
+- **A property samples on its own clock.** `$past`, `|=>`, `##N` and every bound count ticks of the
+  clock the property is written on. A `disable iff` ends an attempt at any step, as in SVA, not only
+  at a tick of that clock.
+- **The counterexample names the clocks that tick** at each step: `ticks:` in the text, `ticks` in
+  each entry of `trace.steps`. `diagnostics.independent_clocks` lists the clocks. The replay bench
+  (`--emit-testbench`) raises exactly those clocks at each step.
+- **No metastability.** A flop that samples a changing signal gets the old value or the new one, and
+  all bits of a bus are sampled at one instant. A binary counter sent across without Gray coding can
+  be HOLDS here and fail in silicon: run `sv cdc-lint` too.
+- **`--reset`** starts the run from the state the reset leaves after every clock has ticked under it.
+- **The checks on a HOLDS are the one-clock ones, asked at the samples of each property's clock:** an
+  antecedent that never holds, a `disable iff` that is always true, a run held in reset, a register a
+  `--pin` stops. What a tie stops is read with every clock ticking: a clock that may stand still is
+  no reason to call a register stopped.
+- **The reachability portfolio is asked first** (`reach-rescue` in `decided_by`), because its IC3
+  members decide these models where the exact engine often does not. `--no-rescue` turns it off and
+  leaves the rows to the selected engine.
+
+What is not checked, or refused, each with its reason in the report:
+
+| design or property | what happens |
+|---|---|
+| liveness, an unbounded `until`, `s_eventually` | not checked: a clock that never ticks again violates it |
+| an `assume property` | not applied, and listed as such: a violation may be a run the assumption excludes |
+| a property that reads a clock as data, or that names no clock | not checked |
+| a memory with a write port or a clocked read port; a latch | the design is refused |
+| a clock that a register reads as data | the design is refused |
+| both edges of one clock beside another clock; a derived clock; a clock with no driver | refused as [above](#one-clock-per-model-multi-clock-designs-are-refused---merge-clock-domains-mununu758) |
+| `--fault`, or `--pin` / `--reset` on a clock; `sv mutate` and every other verb | refused |
+
+The theory, the routing measurements and the tests are in
+[`design/one-tick-per-clock.md`](design/one-tick-per-clock.md).
 
 ### The clocking event of a property (mununu#1378)
 
@@ -1831,7 +1988,10 @@ yosys-slang plugin. The check runs outside mununu's engines, on abc `pdr` for `p
 `smtbmc` for `bmc` by default, and its verdicts carry SymbiYosys's guarantees, not mununu's.
 `clk2fflogic` does not model metastability (a flop sampling a changing input takes the old value),
 which is why incoherent multi-bit samples are the lint's gray-step question rather than this one.
-A native multi-clock lift (a per-domain enable rewrite with ratio constraints) is on the roadmap.
+For a design on several independent input clocks without a memory, `sv verify-auto` explores the same
+interleavings on mununu's own engines
+([above](#several-independent-clocks-each-clock-ticks-on-its-own-mununu1487)); it takes no constraint on
+their ratio.
 
 ### Shrinking a parameterised design: `--param`
 
@@ -4236,6 +4396,7 @@ JSON.
 | `4` | **an expectation was not met** (mununu#537) — the run worked and disagreed with a `--expect-*` claim. Distinct from `1` (the run failed) on purpose, and it SUPERSEDES `--fail-on`: under `--expect-violated`, `2` would fire on the very violation you asked for. |
 | `1` | tool error (bad file, unparseable atom, missing toolchain) |
 | `64` | **usage error** — the command line itself was rejected (an unknown flag, a missing argument, a bad value), `EX_USAGE`. Until 0.5 this was clap's `2`, the same code as VIOLATED. |
+| `141` | **the output was closed before it was complete** (`mununu … \| head`) — the code a shell gives a program ended by `SIGPIPE`, with no message. The report was cut, so this is never a pass: under `set -o pipefail` the step fails. An output that cannot be written for another reason (a full disk) is a tool error, `1`. |
 
 - `--fail-on <violated\|unknown\|none>` picks the gate policy. Default `violated`:
   an undecided `unknown` does **not** fail the build (it is "not decided," not

@@ -82,7 +82,7 @@ fn fixpoint_polarity(f: &Formula, body: NodeId) -> Result<Option<Polarity>, Stri
 }
 
 /// Print a node back in the syntax `mu_calculus::parser` reads.
-pub(super) fn print(f: &Formula, id: NodeId) -> Result<String, String> {
+pub(crate) fn print(f: &Formula, id: NodeId) -> Result<String, String> {
     Ok(match f.node(id) {
         Node::True => "true".to_string(),
         Node::False => "false".to_string(),

@@ -160,12 +160,12 @@ pub struct LlvmExtractOptions {
     /// alphabet. Phase L3 will extend this with polling-loop
     /// detection.
     pub synthesize_automaton: bool,
-    /// Phase L7: when `true` and ≥2 non-ISR functions have
-    /// synthesised automata, emit a top-level `Driver` automaton
-    /// that non-deterministically dispatches to each entry point
-    /// via `call_<fn>` / `return_<fn>` rendezvous labels. Disabled
-    /// by default so single-entry-point use cases get a cleaner
-    /// output without the dispatch layer.
+    /// Phase L7, mununu#1361: when `true` and two or more non-ISR functions access a
+    /// register, they are written as ONE automaton, `Driver`: `Idle`, and each function's
+    /// accesses as a path from `Idle` and back
+    /// ([`crate::codesign::c_extract::synthesise_driver_automaton_ctxdsl`]). Those functions
+    /// then have no automaton of their own. Off by default: each function is its own
+    /// automaton, a fragment that loads alone.
     pub driver_mode: bool,
 }
 
@@ -206,6 +206,15 @@ pub enum LlvmExtractWarning {
     /// and no function gave one: none accesses a register of the map. The output is a model
     /// with no automaton, and it used to be written with nothing said.
     NoAutomaton { functions: Vec<String> },
+    /// mununu#1361 — more than one of the automata written declares the write label
+    /// controllable (each writes the register), and a model gives a label one owner: the
+    /// automata do not load together. `driver` says whether the extraction already folded
+    /// the entry points into `Driver` (the other owner is then an interrupt handler).
+    SharedWriteLabel {
+        label: String,
+        automata: Vec<String>,
+        driver: bool,
+    },
 }
 
 impl fmt::Display for LlvmExtractWarning {
@@ -247,6 +256,32 @@ impl fmt::Display for LlvmExtractWarning {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            LlvmExtractWarning::SharedWriteLabel {
+                label,
+                automata,
+                driver,
+            } => {
+                let names = automata
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "the automata {names} each declare `{label}` controllable (each writes that register), and a model gives a label one owner: they do not load into one model. "
+                )?;
+                if *driver {
+                    write!(
+                        f,
+                        "One of them is an interrupt handler, which the extraction keeps apart from the driver; there is no setting for this (a mununu limitation)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Extract with `--driver-mode` to get one automaton for the entry points"
+                    )
+                }
+            }
             LlvmExtractWarning::RecursiveCall { function } => write!(
                 f,
                 "{function}: recursive call cycle broken \u{2014} callee accesses not unrolled (over-approximation; sound for safety, may affect liveness)"
@@ -290,10 +325,10 @@ pub struct LlvmExtraction {
     /// ISR. `None` when no ISRs are present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composition_ctxdsl: Option<String>,
-    /// Phase L7: top-level CTXDSL `Driver` automaton that non-
-    /// deterministically dispatches to each non-ISR entry point.
-    /// `Some` only when [`LlvmExtractOptions::driver_mode`] is set
-    /// AND ≥2 non-ISR functions have synthesised automata.
+    /// Phase L7, mununu#1361: the `Driver` automaton — `Idle`, and each non-ISR entry
+    /// point's accesses as a path from `Idle` and back. `Some` only when
+    /// [`LlvmExtractOptions::driver_mode`] is set AND two or more non-ISR functions access a
+    /// register; those functions then carry no `automaton_ctxdsl` of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_ctxdsl: Option<String>,
 }
@@ -320,7 +355,8 @@ pub struct LlvmFunctionSummary {
     /// Phase L2: CTXDSL automaton fragment synthesised from
     /// [`Self::accesses`]. `Some` only when synthesis was requested
     /// via [`LlvmExtractOptions::synthesize_automaton`] and the
-    /// function has at least one matched access.
+    /// function has at least one matched access — and, since mununu#1361, the function is
+    /// not a path of the driver's one automaton ([`LlvmExtraction::driver_ctxdsl`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automaton_ctxdsl: Option<String>,
     /// Phase L6: `true` when the function carries an `@mununu_isr`
@@ -494,32 +530,45 @@ fn summarise(module: &Module, source_text: &str, options: &LlvmExtractOptions) -
         });
     }
 
-    // Phase L6: emit a top-level CTXDSL `compositions { ... }` block
+    // Phase L7, mununu#1361 — under `driver_mode`, two or more non-ISR entry points are ONE
+    // automaton: `Driver`, with each entry point's accesses as a path from `Idle` and back.
+    // Their own automata are not written beside it (each label has one owner).
+    let mut functions = functions;
+    let driver_ctxdsl = if options.driver_mode {
+        let entries: Vec<(&str, &[RegisterAccess])> = functions
+            .iter()
+            .filter(|f| !f.is_isr && f.automaton_ctxdsl.is_some())
+            .map(|f| (f.name.as_str(), f.accesses.as_slice()))
+            .collect();
+        (entries.len() >= 2)
+            .then(|| crate::codesign::c_extract::synthesise_driver_automaton_ctxdsl(&entries))
+    } else {
+        None
+    };
+    if driver_ctxdsl.is_some() {
+        for f in functions.iter_mut().filter(|f| !f.is_isr) {
+            f.automaton_ctxdsl = None;
+        }
+    }
+
+    // Phase L6: emit a top-level CTXDSL `composition { ... }` block
     // when any ISR functions are present. The composition is
     // asynchronous (Doc C §C.5): main-thread + each ISR interleave
     // non-deterministically.
     let composition_ctxdsl = if !isr_function_names.is_empty() {
-        Some(synthesise_compositions_ctxdsl(&functions))
+        Some(synthesise_compositions_ctxdsl(
+            &functions,
+            driver_ctxdsl.is_some(),
+        ))
     } else {
         None
     };
 
-    // Phase L7: emit a top-level Driver automaton when driver_mode
-    // is on and ≥2 non-ISR entry points have synthesised automata.
-    // The driver non-deterministically dispatches to each entry.
-    let driver_ctxdsl = if options.driver_mode {
-        let non_isr_with_automaton: Vec<&LlvmFunctionSummary> = functions
-            .iter()
-            .filter(|f| !f.is_isr && f.automaton_ctxdsl.is_some())
-            .collect();
-        if non_isr_with_automaton.len() >= 2 {
-            Some(synthesise_driver_ctxdsl(&non_isr_with_automaton))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // mununu#1361 — automata that will not load into one model: a write label is declared
+    // controllable by each automaton that writes the register, and a label has one owner.
+    if options.synthesize_automaton {
+        warnings.extend(shared_write_labels(&functions, driver_ctxdsl.is_some()));
+    }
 
     LlvmExtraction {
         source_filename: module.source_filename.clone(),
@@ -1010,7 +1059,7 @@ fn detect_isr_functions(source_text: &str) -> std::collections::HashSet<String> 
 /// Doc C §C.5 mandates asynchronous composition for ISR + main-
 /// thread interleaving (synchronous would be unsound — ISRs
 /// preempt the main thread at arbitrary points).
-fn synthesise_compositions_ctxdsl(functions: &[LlvmFunctionSummary]) -> String {
+fn synthesise_compositions_ctxdsl(functions: &[LlvmFunctionSummary], driver: bool) -> String {
     use std::fmt::Write;
     let main_thread_fns: Vec<&LlvmFunctionSummary> = functions
         .iter()
@@ -1024,10 +1073,16 @@ fn synthesise_compositions_ctxdsl(functions: &[LlvmFunctionSummary]) -> String {
     // [a, b]; } }`, as `codesign couple` writes it). The `compositions { composition Name =
     // asynchronous { member a; } }` written here before was no CTXDSL: a firmware with an ISR
     // gave a fragment that did not parse.
-    let members: Vec<String> = main_thread_fns
-        .iter()
-        .chain(isr_fns.iter())
-        .map(|f| ctxdsl_ident(&f.name))
+    // mununu#1361 — with a driver the main thread is the one `Driver` automaton.
+    let members: Vec<String> = driver
+        .then(|| "Driver".to_string())
+        .into_iter()
+        .chain(
+            main_thread_fns
+                .iter()
+                .chain(isr_fns.iter())
+                .map(|f| ctxdsl_ident(&f.name)),
+        )
         .collect();
     let isrs: Vec<String> = isr_fns.iter().map(|f| ctxdsl_ident(&f.name)).collect();
     let mut buf = String::new();
@@ -1040,79 +1095,41 @@ fn synthesise_compositions_ctxdsl(functions: &[LlvmFunctionSummary]) -> String {
     buf
 }
 
-/// Phase L7: emit a top-level `Driver` automaton that non-
-/// deterministically dispatches to each non-ISR entry point. Each
-/// entry's automaton stays separate; the driver's role is to model
-/// "the application can call any entry point at any time."
-///
-/// The emitted shape:
-///
-/// ```ctxdsl
-/// automata {
-///     automaton Driver {
-///         controllable {
-///             call_uart_send;
-///             call_uart_recv;
-///             return_uart_send;
-///             return_uart_recv;
-///         }
-///         states {
-///             state Idle initial;
-///             state Calling_uart_send;
-///             state Calling_uart_recv;
-///         }
-///         transitions {
-///             transition Idle -> Calling_uart_send on label call_uart_send;
-///             transition Calling_uart_send -> Idle on label return_uart_send;
-///             transition Idle -> Calling_uart_recv on label call_uart_recv;
-///             transition Calling_uart_recv -> Idle on label return_uart_recv;
-///         }
-///     }
-/// }
-/// ```
-///
-/// The per-function automata are unchanged; the user wires them
-/// into the driver by adding matching `call_<fn>` / `return_<fn>`
-/// transitions at their entry/exit states (or via a CTXDSL
-/// composition block with shared labels).
-fn synthesise_driver_ctxdsl(entries: &[&LlvmFunctionSummary]) -> String {
-    use std::fmt::Write;
-    let mut buf = String::new();
-    let _ = writeln!(buf, "    automata {{");
-    let _ = writeln!(buf, "        automaton Driver {{");
-    let _ = writeln!(buf, "            controllable {{");
-    for f in entries {
-        // mununu#1361 — `label <name>;`, as the parser reads a controllable block; the bare
-        // names written here made every `--driver-mode` output a file that does not parse.
-        let _ = writeln!(buf, "                label call_{name};", name = f.name);
-        let _ = writeln!(buf, "                label return_{name};", name = f.name);
+/// mununu#1361 — the write labels more than one written automaton declares controllable,
+/// each with the automata that do: the functions' own automata without a driver, the
+/// `Driver` and the interrupt handlers with one. One warning per label.
+fn shared_write_labels(functions: &[LlvmFunctionSummary], driver: bool) -> Vec<LlvmExtractWarning> {
+    let mut writers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in functions {
+        // Under a driver a non-ISR function with accesses is a path of `Driver`.
+        let automaton = if f.automaton_ctxdsl.is_some() {
+            ctxdsl_ident(&f.name)
+        } else if driver && !f.is_isr && !f.accesses.is_empty() {
+            "Driver".to_string()
+        } else {
+            continue;
+        };
+        for access in f.accesses.iter().filter(|a| a.kind == AccessKind::Write) {
+            let label = crate::codesign::coupling::rendezvous_label_name(
+                &access.register,
+                access.field.as_deref(),
+                access.kind,
+            );
+            let owners = writers.entry(label).or_default();
+            if !owners.contains(&automaton) {
+                owners.push(automaton.clone());
+            }
+        }
     }
-    let _ = writeln!(buf, "            }}");
-    let _ = writeln!(buf);
-    let _ = writeln!(buf, "            states {{");
-    let _ = writeln!(buf, "                state Idle initial;");
-    for f in entries {
-        let _ = writeln!(buf, "                state Calling_{name};", name = f.name);
-    }
-    let _ = writeln!(buf, "            }}");
-    let _ = writeln!(buf);
-    let _ = writeln!(buf, "            transitions {{");
-    for f in entries {
-        let _ = writeln!(
-            buf,
-            "                transition Idle -> Calling_{name} on label call_{name};",
-            name = f.name
-        );
-        let _ = writeln!(
-            buf,
-            "                transition Calling_{name} -> Idle on label return_{name};",
-            name = f.name
-        );
-    }
-    let _ = writeln!(buf, "            }}");
-    let _ = writeln!(buf, "        }}");
-    let _ = writeln!(buf, "    }}");
-    buf
+    writers
+        .into_iter()
+        .filter(|(_, owners)| owners.len() > 1)
+        .map(|(label, automata)| LlvmExtractWarning::SharedWriteLabel {
+            label,
+            automata,
+            driver,
+        })
+        .collect()
 }
 
 /// Sanitise a function name into a CTXDSL identifier shape that
@@ -2501,18 +2518,145 @@ define void @uart_recv() {
         };
         let ext = extract_from_ir_text_with_options(two_entry_driver_ir(), &opts).unwrap();
         let driver = ext.driver_ctxdsl.as_ref().expect("Driver emitted");
+        // Each entry point has one access: a path of one step, from `Idle` and back.
         for marker in [
             "automaton Driver",
             "state Idle initial",
-            "state Calling_uart_send",
-            "state Calling_uart_recv",
-            "Idle -> Calling_uart_send on label call_uart_send",
-            "Calling_uart_send -> Idle on label return_uart_send",
-            "Idle -> Calling_uart_recv on label call_uart_recv",
-            "Calling_uart_recv -> Idle on label return_uart_recv",
+            "// uart_send",
+            "transition Idle -> Idle on label wr_data_byte",
+            "// uart_recv",
+            "transition Idle -> Idle on label rd_status_tx_busy",
         ] {
             assert!(driver.contains(marker), "missing `{marker}` in:\n{driver}");
         }
+        assert!(!driver.contains("call_uart_send"), "{driver}");
+        // The entry points are paths of the driver: they have no automaton of their own.
+        assert!(ext.functions.iter().all(|f| f.automaton_ctxdsl.is_none()));
+    }
+
+    /// mununu#1361 — two entry points that write one register. One automaton per function
+    /// gave the write label two owners, which a model refuses. Under `driver_mode` the
+    /// document the extraction writes — the functions' automata (none now), the driver, the
+    /// interrupt handler's automaton and the composition — parses AND loads, and each
+    /// controllable label has one owner. Without `driver_mode` the functions keep their own
+    /// automata and the extraction says they do not load together.
+    #[test]
+    fn x1361_a_driver_is_one_automaton_and_every_label_has_one_owner() {
+        // Both write DATA; `twim_tx` polls STATUS first, `twim_rx` reads it after.
+        let ir = r#"@UART = external constant ptr, align 8
+%struct.UART_TypeDef = type { i32, i32, i32 }
+define void @twim_tx() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 1
+  %3 = load volatile i32, ptr %2, align 4
+  %4 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 2
+  store volatile i8 0, ptr %4, align 4
+  store volatile i8 1, ptr %4, align 4
+  ret void
+}
+define void @twim_rx() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 2
+  store volatile i8 0, ptr %2, align 4
+  %3 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 1
+  %4 = load volatile i32, ptr %3, align 4
+  ret void
+}
+define void @UART_IRQHandler() {
+  %1 = load ptr, ptr @UART, align 8
+  %2 = getelementptr inbounds %struct.UART_TypeDef, ptr %1, i32 0, i32 1
+  %3 = load volatile i32, ptr %2, align 4
+  ret void
+}
+"#;
+        let source = "void twim_tx(void) {}\nvoid twim_rx(void) {}\n\n/**\n * @mununu_isr\n */\nvoid UART_IRQHandler(void) {}\n";
+        let document = |ext: &LlvmExtraction| -> String {
+            let mut body: String = ext
+                .functions
+                .iter()
+                .filter_map(|f| f.automaton_ctxdsl.clone())
+                .collect();
+            body.extend(ext.driver_ctxdsl.clone());
+            body.extend(ext.composition_ctxdsl.clone());
+            format!("context Firmware {{\n{body}}}\n")
+        };
+        let load = |model: &str| -> Result<(), String> {
+            let doc = crate::context_dsl::parser::parse(model).map_err(|e| e.to_string())?;
+            crate::context_dsl::realize::realize(&doc, &[])
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        };
+        let shared = |ext: &LlvmExtraction| -> Vec<(String, Vec<String>)> {
+            ext.warnings
+                .iter()
+                .filter_map(|w| match w {
+                    LlvmExtractWarning::SharedWriteLabel {
+                        label, automata, ..
+                    } => Some((label.clone(), automata.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let driver_mode = LlvmExtractOptions {
+            register_map: Some(uart_register_map()),
+            synthesize_automaton: true,
+            driver_mode: true,
+            ..Default::default()
+        };
+        let ext = extract_from_ir_text_with_options_and_source(ir, source, &driver_mode).unwrap();
+        let driver = ext.driver_ctxdsl.clone().expect("a driver");
+        // Declared controllable once (the other occurrences are `on label …` of transitions).
+        assert_eq!(
+            driver
+                .matches("\n                label wr_data_byte;")
+                .count(),
+            1,
+            "{driver}"
+        );
+        for marker in [
+            "transition Idle -> Twim_tx_S1 on label rd_status_tx_busy",
+            "transition Twim_tx_S1 -> Twim_tx_S2 on label wr_data_byte",
+            "transition Twim_tx_S2 -> Idle on label wr_data_byte",
+            "transition Idle -> Twim_rx_S1 on label wr_data_byte",
+            "transition Twim_rx_S1 -> Idle on label rd_status_tx_busy",
+        ] {
+            assert!(driver.contains(marker), "missing `{marker}` in:\n{driver}");
+        }
+        let model = document(&ext);
+        assert!(
+            model.contains("members [Driver, UART_IRQHandler];"),
+            "{model}"
+        );
+        if let Err(why) = load(&model) {
+            panic!("the driver-mode document does not load: {why}\n{model}");
+        }
+        assert!(shared(&ext).is_empty(), "{:?}", ext.warnings);
+
+        // Without the driver: one automaton per function, which do not load together, and
+        // the extraction says which label and which automata.
+        let per_function = LlvmExtractOptions {
+            driver_mode: false,
+            ..driver_mode.clone()
+        };
+        let ext = extract_from_ir_text_with_options_and_source(ir, source, &per_function).unwrap();
+        assert!(ext.driver_ctxdsl.is_none());
+        let why = load(&document(&ext)).expect_err("two owners of one label");
+        assert!(why.contains("wr_data_byte"), "{why}");
+        assert_eq!(
+            shared(&ext),
+            vec![(
+                "wr_data_byte".to_string(),
+                vec!["Twim_tx".to_string(), "Twim_rx".to_string()]
+            )]
+        );
+        let said = ext
+            .warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(said.contains("`--driver-mode`"), "{said}");
     }
 
     #[test]
@@ -2573,8 +2717,8 @@ void UART_IRQHandler(void) {}
         };
         let ext = extract_from_ir_text_with_options_and_source(ir, source, &opts).unwrap();
         let driver = ext.driver_ctxdsl.as_ref().expect("Driver emitted");
-        assert!(driver.contains("Calling_uart_send"));
-        assert!(driver.contains("Calling_uart_recv"));
+        assert!(driver.contains("// uart_send"));
+        assert!(driver.contains("// uart_recv"));
         // The ISR is composed *asynchronously* via the L6
         // composition block, not dispatched by the Driver.
         assert!(!driver.contains("UART_IRQHandler"));
@@ -3113,7 +3257,7 @@ define void @UART_IRQHandler() {
             .collect();
         let driver = ext.driver_ctxdsl.clone().expect("a driver");
         let composition = ext.composition_ctxdsl.clone().expect("a composition");
-        assert!(driver.contains("label call_uart_send;"), "{driver}");
+        assert!(driver.contains("label wr_data_byte;"), "{driver}");
         for (what, body) in [
             ("the functions' automata", automata.clone()),
             ("the automata and the driver", format!("{automata}{driver}")),

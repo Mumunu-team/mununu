@@ -1,4 +1,8 @@
 ; BTOR2 lift of OpenTitan prim_arbiter_tree (N=8) — examples/verify/dc_opentitan_prim_arbiter_tree (Apache-2.0, upstream commit in its UPSTREAM_COMMIT.txt), lifted 2026-10-11 by sv verify-auto (sv2v + yosys read_verilog) and dumped with MUNUNU_SHADOW_BTOR2_DUMP: reset pinned inactive, 1 `@mununu_guarantee` as a comment. mununu#663: the cube decides AG EF (gnt_o == 0) with smt-per-target-standard and leaves it ⊥ may-only.
+; Copyright lowRISC contributors (OpenTitan project).
+; Licensed under the Apache License, Version 2.0, see LICENSE for details.
+; SPDX-License-Identifier: Apache-2.0
+; Modified: extracted from hw/ip/prim/rtl/prim_arbiter_tree.sv (lowRISC/opentitan 558921ccc8ae), lifted to BTOR2.
 ; mununu#552 — the BTOR2 the engine runs, dumped after model preparation.
 ; INCLUDES: the SV lift, `$past` shadow registers, reset pinning,
 ;           `--config-value` pins, and any `sv mutate` fault.

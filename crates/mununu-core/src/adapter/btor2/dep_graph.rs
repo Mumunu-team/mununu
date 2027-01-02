@@ -577,7 +577,8 @@ pub fn extract_property_seeds(file: &Btor2File) -> HashSet<String> {
 /// bitwise, `not`) maps exactly; a carry chain (`add`, `sub`, `inc`, `dec`, `neg`) makes bit `i`
 /// depend on every bit at or below `i`; a comparison, reduction, multiplication, division, shift
 /// by a symbolic amount, overflow predicate — and anything unrecognised — depend on EVERY bit of
-/// both operands; a shift or rotate by a CONSTANT amount is re-mapped by that amount; `ite`
+/// both operands; a shift or rotate by a CONSTANT amount is re-mapped by that amount as the engine
+/// reads it (its literal at its sort's width, complemented under a negated operand); `ite`
 /// makes every output bit depend on the whole condition. An out-of-cone bit therefore cannot
 /// influence any in-cone bit's next value nor the property's atoms, which is what lets
 /// [`super::bit_blast::narrow_leaves`] pin it to a constant without moving a verdict. `init`
@@ -588,7 +589,8 @@ pub fn extract_property_seeds(file: &Btor2File) -> HashSet<String> {
 /// `state`): arrays are not bit-vectors, and the signal-level cone's memory havoc is the path for
 /// those. Also `None` when `atoms` is empty (no cone to speak of).
 pub fn bit_cone(file: &Btor2File, atoms: &[String]) -> Option<HashMap<Nid, Vec<bool>>> {
-    use super::ast::{ConstValue, Op, Sort};
+    use super::ast::{Op, Sort};
+    use super::bv::Bv;
     if atoms.is_empty() {
         return None;
     }
@@ -607,24 +609,8 @@ pub fn bit_cone(file: &Btor2File, atoms: &[String]) -> Option<HashMap<Nid, Vec<b
     // so one pass in declaration order sees every operand before its use.
     type Support = Vec<HashSet<(Nid, usize)>>;
     let mut support: HashMap<Nid, Support> = HashMap::new();
-    let mut consts: HashMap<Nid, u128> = HashMap::new();
+    let mut consts: HashMap<Nid, Bv> = HashMap::new();
     let mut array_nids: HashSet<Nid> = HashSet::new();
-    let const_u128 = |v: &ConstValue, w: usize| -> u128 {
-        match v {
-            ConstValue::Zero => 0,
-            ConstValue::One => 1,
-            ConstValue::Ones => {
-                if w == 0 || w >= 128 {
-                    u128::MAX
-                } else {
-                    (1u128 << w) - 1
-                }
-            }
-            ConstValue::Dec(d) => *d as u128,
-            ConstValue::Bin(b) => u128::from_str_radix(b, 2).unwrap_or(0),
-            ConstValue::Hex(h) => u128::from_str_radix(h, 16).unwrap_or(0),
-        }
-    };
     for line in &file.lines {
         match &line.node {
             Node::State { sort, .. } | Node::Input { sort, .. } => {
@@ -639,7 +625,12 @@ pub fn bit_cone(file: &Btor2File, atoms: &[String]) -> Option<HashMap<Nid, Vec<b
             }
             Node::Const { sort, value, .. } => {
                 let w = widths.get(sort).copied().unwrap_or(0);
-                consts.insert(line.nid, const_u128(value, w));
+                // The engine's own reading of the literal: of its sort's width, a negative
+                // decimal in two's complement. One it cannot read stays out, and a shift by it
+                // is then a shift by an unknown amount.
+                if let Ok(v) = super::bit_blast::eval_const_value(value, w as u32) {
+                    consts.insert(line.nid, v);
+                }
                 support.insert(line.nid, vec![HashSet::new(); w]);
             }
             Node::Op { op, sort, args, .. } => {
@@ -740,12 +731,23 @@ pub fn bit_cone(file: &Btor2File, atoms: &[String]) -> Option<HashMap<Nid, Vec<b
                             .collect()
                     }
                     Op::Sll | Op::Srl | Op::Sra | Op::Rol | Op::Ror => {
-                        match args.get(1).and_then(|o| consts.get(&o.nid())) {
-                            // A constant amount is a re-map (sra fills from the sign bit; rotates
-                            // wrap). Over-approximated where the exact source is out of range.
-                            Some(&k) => {
+                        let amount = args.get(1).and_then(|o| {
+                            let v = consts.get(&o.nid())?;
+                            Some(if o.is_negated() { v.not() } else { v.clone() })
+                        });
+                        match amount {
+                            // A constant amount is a re-map, by the amount the engine shifts by:
+                            // a shift by the width or more leaves the fill (0, or for `sra` the
+                            // sign bit), and only a rotate wraps.
+                            // SOUNDNESS: every operator, amount and operand spelling is compared
+                            // with the evaluator in
+                            // `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator`.
+                            Some(k) => {
                                 let n = sa.len().max(1);
-                                let k = (k as usize) % n.max(1);
+                                let k = match op {
+                                    Op::Rol | Op::Ror => k.rem_width(n as u32) as usize,
+                                    _ => k.saturate_to(n as u32) as usize,
+                                };
                                 (0..w)
                                     .map(|i| match op {
                                         Op::Sll => {
@@ -1239,6 +1241,217 @@ mod bit_cone_tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The bit-vector operators over `w`-bit operands `a` (nid 10) and `b` (nid 11), one design
+    /// per operand spelling the reader has to follow: two inputs, a constant second operand in
+    /// every value and spelling, and each of them negated (`-11`, the bitwise complement). The
+    /// result node is 20; the match has no wildcard, so a new `Op` has to say what it is here.
+    fn designs_of(op: super::super::ast::Op, w: usize) -> Vec<(String, usize)> {
+        use super::super::ast::Op;
+        let sorts = format!(
+            "1 sort bitvec 1\n2 sort bitvec {w}\n3 sort bitvec {}\n4 sort bitvec {}\n",
+            2 * w,
+            w + 2
+        );
+        let kw = op.keyword();
+        let two = format!("{sorts}10 input 2 a\n11 input 2 b\n");
+        // The second operand as a constant: every value, then the spellings whose value is not
+        // the digits read as a number of the operand's width.
+        let mut seconds = vec![two.clone()];
+        for v in 0..(1u32 << w) {
+            seconds.push(format!("{sorts}10 input 2 a\n11 const 2 {v:0w$b}\n"));
+            seconds.push(format!("{sorts}10 input 2 a\n11 constd 2 -{v}\n"));
+            seconds.push(format!("{sorts}10 input 2 a\n11 consth 2 {v:x}\n"));
+        }
+        seconds.push(format!("{sorts}10 input 2 a\n11 ones 2\n"));
+        seconds.push(format!("{sorts}10 input 2 a\n11 one 2\n"));
+        let binary = |sort: u32, out: usize| -> Vec<(String, usize)> {
+            seconds
+                .iter()
+                .flat_map(|d| {
+                    ["10 11", "-10 11", "10 -11"]
+                        .map(|args| (format!("{d}20 {kw} {sort} {args} r\n"), out))
+                })
+                .collect()
+        };
+        let unary = |sort: u32, out: usize| -> Vec<(String, usize)> {
+            ["10", "-10"]
+                .map(|a| (format!("{two}20 {kw} {sort} {a} r\n"), out))
+                .to_vec()
+        };
+        match op {
+            Op::Not | Op::Inc | Op::Dec | Op::Neg => unary(2, w),
+            Op::Redand | Op::Redor | Op::Redxor => unary(1, 1),
+            Op::Iff | Op::Implies => ["12 13", "-12 13", "12 -13"]
+                .map(|args| {
+                    let d = format!("{two}12 slice 1 10 0 0\n13 slice 1 11 1 1\n");
+                    (format!("{d}20 {kw} 1 {args} r\n"), 1)
+                })
+                .to_vec(),
+            Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::Nand
+            | Op::Nor
+            | Op::Xnor
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Sll
+            | Op::Srl
+            | Op::Sra
+            | Op::Rol
+            | Op::Ror
+            | Op::Sdiv
+            | Op::Udiv
+            | Op::Smod
+            | Op::Srem
+            | Op::Urem => binary(2, w),
+            Op::Eq
+            | Op::Neq
+            | Op::Sgt
+            | Op::Ugt
+            | Op::Sgte
+            | Op::Ugte
+            | Op::Slt
+            | Op::Ult
+            | Op::Slte
+            | Op::Ulte
+            | Op::Saddo
+            | Op::Ssubo
+            | Op::Smulo
+            | Op::Uaddo
+            | Op::Usubo
+            | Op::Umulo
+            | Op::Sdivo => binary(1, 1),
+            Op::Concat => binary(3, 2 * w),
+            Op::Slice => (0..w)
+                .map(|b| (format!("{two}20 slice 1 -10 {b} {b} r\n"), 1))
+                .collect(),
+            Op::Uext | Op::Sext => ["10", "-10"]
+                .map(|a| (format!("{two}20 {kw} 4 {a} 2 r\n"), w + 2))
+                .to_vec(),
+            Op::Ite => ["12 10 11", "-12 -10 11", "12 11 -10"]
+                .map(|args| {
+                    let d = format!("{two}12 slice 1 10 1 1\n");
+                    (format!("{d}20 ite 2 {args} r\n"), w)
+                })
+                .to_vec(),
+            // Array sorts: `bit_cone` answers `None` for a cone that reaches one.
+            Op::Read | Op::Write => Vec::new(),
+        }
+    }
+
+    /// mununu#1499 — the cone's soundness as a property of the engine's own evaluator: for every
+    /// operator and every operand spelling, an input bit left OUT of the cone of a result bit
+    /// never changes that result bit, whatever the inputs hold. `narrow_leaves` pins such a bit to
+    /// 0, so one that does change it moves a verdict: `sra` by a constant at or past the width
+    /// named bit `i + k mod w` where the result is the sign bit, and a constant amount written
+    /// negative, or read through a negated operand, was another number than the one the engine
+    /// shifts by.
+    #[test]
+    fn x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator() {
+        use super::super::ast::Op;
+        use super::super::bit_blast::simulate_one_step_probe;
+        let mut wrong: Vec<String> = Vec::new();
+        for kw in Op::KEYWORDS {
+            let op = Op::from_keyword(kw).expect("a listed keyword parses");
+            for w in [3usize, 4] {
+                for (design, out_w) in designs_of(op, w) {
+                    // One named slice per result bit, so the cone is asked bit by bit.
+                    let mut text = design.clone();
+                    for i in 0..out_w {
+                        text.push_str(&format!("{} slice 1 20 {i} {i} y{i}\n", 30 + i));
+                    }
+                    let file = parser::parse(&text).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+                    let inputs: Vec<(Nid, &str)> = [(10, "a"), (11, "b")]
+                        .into_iter()
+                        .filter(|(n, _)| text.contains(&format!("{n} input")))
+                        .collect();
+                    let run = |v: u128| -> u128 {
+                        let vals: HashMap<String, u128> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(k, (_, name))| {
+                                (name.to_string(), (v >> (k * w)) & ((1 << w) - 1))
+                            })
+                            .collect();
+                        simulate_one_step_probe(&file, &HashMap::new(), &vals, &[20])
+                            .unwrap_or_else(|e| panic!("{e:?}\n{text}"))
+                            .probed[&20]
+                    };
+                    let bits = inputs.len() * w;
+                    let table: Vec<u128> = (0..1u128 << bits).map(run).collect();
+                    for i in 0..out_w {
+                        let c = cone_of(&text, &[&format!("y{i}")]);
+                        for flip in 0..bits {
+                            let (nid, bit) = (inputs[flip / w].0, flip % w);
+                            if kept(&c, nid).contains(&bit) {
+                                continue;
+                            }
+                            if (0..table.len())
+                                .any(|v| (table[v] ^ table[v ^ (1 << flip)]) >> i & 1 == 1)
+                            {
+                                let last: Vec<&str> = design.lines().rev().take(2).collect();
+                                wrong.push(format!("result bit {i}, `{nid}`[{bit}]: {last:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} dependencies the cone leaves out, the first: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(12)]
+        );
+    }
+
+    /// mununu#1499 — the verdict the missing dependency moved: `y` is bit 0 of `x >>> 6` on a
+    /// 5-bit `x`, which is `x`'s sign bit, and `x` loads a free input, so `y == 0` always is
+    /// violated. The bit-level cone kept `x[1]`, pinned `x[4]` to 0 and the exact engine said
+    /// holds. The signal-level cone is the oracle for the other operators and amounts.
+    #[test]
+    fn x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register() {
+        use super::super::symbolic_bitblast::{
+            ExactSymbolicOptions, ExactVerdict, exact_symbolic_verdict_with_options,
+        };
+        let f = crate::mu_calculus::parser::parse("nu X. ((y == 0) && [] X)").expect("formula");
+        let run = |text: &str, signal_level_coi: bool| {
+            let opts = ExactSymbolicOptions {
+                signal_level_coi,
+                ..Default::default()
+            };
+            exact_symbolic_verdict_with_options(text, &f, &opts)
+        };
+        let design = |op: &str, amount: &str, arg: &str, bit: usize| {
+            format!(
+                "1 sort bitvec 1\n2 sort bitvec 5\n3 input 2 din\n4 state 2 x\n5 zero 2\n\
+                 6 init 2 4 5\n7 next 2 4 3\n8 constd 2 {amount}\n9 {op} 2 4 {arg}\n\
+                 10 slice 1 9 {bit} {bit} y\n"
+            )
+        };
+        assert_eq!(
+            run(&design("sra", "6", "8", 0), false).expect("decided"),
+            ExactVerdict::Violated,
+            "x >>> 6 is the sign bit"
+        );
+        for op in ["sll", "srl", "sra"] {
+            for amount in ["0", "1", "4", "5", "6", "9", "31", "-1", "-3", "-30"] {
+                for arg in ["8", "-8"] {
+                    for bit in [0, 2, 4] {
+                        let text = design(op, amount, arg, bit);
+                        assert_eq!(
+                            run(&text, false).expect("bit-level"),
+                            run(&text, true).expect("signal-level"),
+                            "{op} by {amount} (operand {arg}), bit {bit}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// mununu#602 — a 64-bit register read through a constant part-select brings the slice

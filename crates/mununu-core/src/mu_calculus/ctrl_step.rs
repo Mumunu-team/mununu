@@ -33,18 +33,24 @@
 //! engine: none of its own; a pure function of the transitions of one state.
 
 use super::trit::Trit;
-use super::{Control, Guard, ModalKind, move_passes_the_filters, state_condition_holds};
+use super::{Control, Guard, GuardNames, ModalKind, move_passes_the_filters};
 use crate::clts::{Clts, IdStorage, StateId};
 
 /// The answer of a modality at a state where `req_cur` or `forb_cur` fails: the step is not asked
-/// for there. `None` where they hold.
-pub(crate) fn not_asked_here<S: IdStorage, L: IdStorage>(
+/// for there. `None` where they hold. At the out-of-bounds sink, where the names may have either
+/// value, the harder of the two readings: the box asks for the step, the diamond fails.
+pub(crate) fn not_asked_here<S: IdStorage>(
     kind: ModalKind,
     guard: &Guard,
     state: StateId<S>,
-    clts: &Clts<S, L>,
+    names: &GuardNames,
 ) -> Option<bool> {
-    (!state_condition_holds(state, guard, clts)).then_some(kind == ModalKind::Box)
+    let (surely, possibly) = names.passes(&guard.current, state.index());
+    let asked = match kind {
+        ModalKind::Box => possibly,
+        ModalKind::Diamond => surely,
+    };
+    (!asked).then_some(kind == ModalKind::Box)
 }
 
 /// May the controller answer the step by enabling none of its own moves?
@@ -85,6 +91,7 @@ impl Choice {
         state: StateId<S>,
         guard: &Guard,
         clts: &Clts<S, L>,
+        names: &GuardNames,
     ) -> Self {
         let mut choice = Choice::default();
         let mut spoiled: Vec<Vec<usize>> = Vec::new();
@@ -94,9 +101,9 @@ impl Choice {
                 continue;
             }
             let key = transition.label_key();
-            if move_passes_the_filters(transition, guard, clts) {
-                choice.chooses = true;
-            } else if !spoiled.contains(&key) {
+            let (surely, possibly) = move_passes_the_filters(transition, guard, clts, names);
+            choice.chooses |= possibly;
+            if !surely && !spoiled.contains(&key) {
                 spoiled.push(key.clone());
             }
             match choice.labels.iter_mut().find(|(k, _)| *k == key) {

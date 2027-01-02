@@ -1450,8 +1450,9 @@ pub fn verify_recoverability_under_assumptions(
                 exact_abstention: None,
                 exact_abstention_reason: None,
                 ladder_stop: None,
-                trace: witness
-                    .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
+                trace: witness.map(|w| {
+                    crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content, &guarded)
+                }),
             };
             if verdict == PropertyVerdict::Holds
                 && target_held_in_reset(btor2_content, good).is_some()
@@ -1637,8 +1638,9 @@ pub(crate) fn recoverability_engines(
                 exact_abstention: None,
                 exact_abstention_reason: None,
                 ladder_stop: None,
-                trace: witness
-                    .map(|w| crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content)),
+                trace: witness.map(|w| {
+                    crate::adapter::slang::verify_auto::lasso_trace(w, btor2_content, &formula_str)
+                }),
             },
         )),
         // Over the bit cap (40 by default, auto-raised to 192) or an unsupported construct: escalate to the
@@ -2004,6 +2006,31 @@ pub fn apply_pins(
                  name a primary input); its inputs: {}",
                 crate::adapter::btor2::reset_init::primary_inputs_listed(btor2)
             ));
+        }
+    }
+    // mununu#966 — a value the input cannot hold would be read truncated and reported whole.
+    if let Ok(file) = crate::adapter::btor2::parser::parse(btor2) {
+        let axis_values = partition
+            .iter()
+            .flat_map(|(name, values)| values.iter().map(move |v| (name.as_str(), *v)));
+        let pin_values = pins.iter().map(|(name, v)| (name.as_str(), *v));
+        use crate::adapter::btor2::pin::values_wider_than_their_input;
+        for (flag, wide) in [
+            (
+                "--pin (API `pins`)",
+                values_wider_than_their_input(&file, pin_values),
+            ),
+            (
+                "--partition (API `partitions`)",
+                values_wider_than_their_input(&file, axis_values),
+            ),
+        ] {
+            if !wide.is_empty() {
+                return Err(format!(
+                    "{flag}: a value does not fit the input it is for: {}",
+                    wide.join("; ")
+                ));
+            }
         }
     }
     let both: Vec<&str> = pins
@@ -7677,6 +7704,30 @@ mod tests {
         apply_pins(ONE_UNRESET, &[], &[], &axis("rst_ni")).expect("a free input is an axis");
     }
 
+    /// mununu#966 — a pinned or partitioned value wider than its input was read truncated: `en_i=2`
+    /// decided the design at 0 and the report said 2.
+    #[test]
+    fn x966_a_value_the_input_cannot_hold_is_refused() {
+        for (pins, partition, flag) in [
+            (vec![("en_i".to_string(), 2)], vec![], "--pin"),
+            (
+                vec![],
+                vec![("en_i".to_string(), vec![0, 2])],
+                "--partition",
+            ),
+        ] {
+            let err = apply_pins(ONE_UNRESET, &[], &pins, &partition).expect_err("does not fit");
+            assert!(
+                err.starts_with(flag)
+                    && err.contains(
+                        "`en_i=2` needs 2 bits and `en_i` has 1 (its largest value is 1)"
+                    ),
+                "{err}"
+            );
+        }
+        apply_pins(ONE_UNRESET, &[], &[("en_i".to_string(), 1)], &[]).expect("fits");
+    }
+
     /// mununu#1342 — with no reset declared the report says that every input is free, whether or
     /// not a register starts free; with one declared it does not.
     #[test]
@@ -7702,6 +7753,69 @@ mod tests {
         assert_eq!(said(ONE_UNRESET, &[]), 1);
         assert_eq!(said(INITIALISED, &declared), 0);
         assert_eq!(said(ONE_UNRESET, &declared), 0);
+    }
+
+    /// mununu#1458 — `q` stays 0, so the output written `-q` stays 1. Read as a rename of the
+    /// register, `AG EF (q_n == 0)` HELD and `AG EF (q_n == 1)` was VIOLATED. The same file
+    /// with a `not` node is the control: both spellings of the inverse give one answer.
+    #[test]
+    fn x1458_a_negated_output_is_decided_on_its_own_value() {
+        let design = |q_n: &str| {
+            format!(
+                "1 sort bitvec 1\n2 zero 1\n3 state 1 q_reg\n4 init 1 3 2\n5 next 1 3 3\n\
+                 6 output 3 q\n{q_n}\n"
+            )
+        };
+        for q_n in [
+            "7 output -3 q_n",
+            "7 not 1 3\n8 output 7 q_n",
+            "7 uext 1 -3 0 q_n",
+        ] {
+            let src = design(q_n);
+            for (good, want) in [
+                ("q == 0", PropertyVerdict::Holds),
+                ("q == 1", PropertyVerdict::Violated),
+                ("q_n == 1", PropertyVerdict::Holds),
+                ("q_n == 0", PropertyVerdict::Violated),
+            ] {
+                assert_eq!(
+                    verify_recoverability(&src, good).expect("exact decides"),
+                    want,
+                    "{q_n}: AG EF ({good})"
+                );
+            }
+        }
+    }
+
+    /// mununu#1460 — the witness of a refuted `AG EF` lists the signals the target reads: `b`
+    /// is the mux of a free input over a register with no name, and the path shows its value
+    /// beside that register's.
+    #[test]
+    fn x1460_a_recoverability_witness_lists_the_signals_the_target_reads() {
+        let src = "1 sort bitvec 1\n2 input 1 clk\n3 input 1 clr_n\n9 sort bitvec 4\n\
+                   10 const 9 0000\n11 state 9\n12 ite 9 3 11 10\n13 output 12 b\n\
+                   17 const 9 0011\n18 ite 9 3 17 10\n19 next 9 11 18\n";
+        let (verdict, attribution) =
+            verify_recoverability_explained(src, "b == 5", &[], &ExactSymbolicOptions::default())
+                .expect("exact decides");
+        assert_eq!(verdict, PropertyVerdict::Violated);
+        let trace = attribution.trace.expect("a witness");
+        assert!(!trace.steps.is_empty());
+        assert!(trace.signal_gaps.is_empty(), "{:?}", trace.signal_gaps);
+        for step in &trace.steps {
+            let of = |cells: &[crate::trace::CexCellView], name: &str| {
+                cells
+                    .iter()
+                    .find(|c| c.register == name)
+                    .and_then(|c| c.value)
+            };
+            let b = of(&step.signals, "b").expect("`b` at every step");
+            let clr_n = of(&step.state, "clr_n")
+                .or_else(|| of(&step.inputs, "clr_n"))
+                .expect("clr_n");
+            let cell = of(&step.state, "state_11").expect("the register behind `b`");
+            assert_eq!(b, if clr_n == 1 { cell } else { 0 }, "{step:?}");
+        }
     }
 }
 

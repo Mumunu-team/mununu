@@ -118,7 +118,8 @@ Parse a CTXDSL context (with optional sidecar files) and return a summary of all
 | `success` | `boolean` | `true` on success. |
 | `summary.context_name` | `string` | Name declared in the context. |
 | `summary.automata` | `AutomatonSummary[]` | One entry per automaton and composition. |
-| `summary.formulas_count` | `number` | Total formulas defined in the context. |
+| `summary.formulas_count` | `number` | Formulas of the context that can be evaluated. |
+| `summary.refused_formulas` | `object` | Formulas mununu cannot evaluate (an `ltl` formula outside the [fragment](LTL-Properties.md)), name → reason. Absent when there is none. |
 | `summary.controllers_count` | `number` | Total controller declarations. |
 | `summary.controllers` | `ControllerSummary[]` | Per-controller realizability and size. |
 
@@ -461,7 +462,7 @@ Evaluate mu-calculus formulas over automata and report which initial states sati
 |-------|------|----------|-------------|
 | `context` | `FileContent` | Yes | Main CTXDSL file. |
 | `sidecars` | `SidecarFile[]` | No | Sidecar files. Defaults to `[]`. |
-| `formula` | `string \| null` | No | Evaluate a specific formula by name. `null` evaluates all user-defined formulas. Mutually exclusive with `template_ref`. |
+| `formula` | `string \| null` | No | Evaluate a specific formula by name. `null` evaluates all user-defined formulas; when one of them cannot be evaluated the answer is a `400` naming it, and the others are asked for by name. Mutually exclusive with `template_ref`. |
 | `template_ref` | `TemplateRef \| null` | No | Instantiate a [property template](Property-Templates) instead of selecting an existing formula. `{"template": "no_deadlock"}` or `{"template": "reachable", "args": {"TARGET": "Idle"}}`. Mutually exclusive with `formula`. |
 | `automaton` | `string \| null` | No | Target automaton. `null` uses each formula's declared targets. |
 | `counterstrategy` | `boolean` | No | Compute counterstrategy for failed formulas. Defaults to `false`. |

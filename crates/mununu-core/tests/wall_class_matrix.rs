@@ -291,8 +291,8 @@ const CRAIG_EMERGENT: &str = "\
 ";
 
 // RTL — lifted i2c (44 registers); the register-dominated cone (86% data-dependent, per the
-// register-width probe) that NO current lever decides. Reproduce: lift examples/… i2c with
-// `sv verify-auto --engine exact-symbolic` + MUNUNU_KEEP_YOSYS_TMP=1.
+// register-width probe) that NO current lever decides. Source revision
+// and lift recipe: fixtures/wall_classes/PROVENANCE.md.
 const I2C_SCL_PADOEN: &str = include_str!("fixtures/wall_classes/i2c_scl_padoen.btor");
 
 // RTL — lifted OpenTitan aes_cipher_control_fsm (5-state sparse FSM), via the Auto→slang
@@ -1605,15 +1605,30 @@ fn safety_cases() -> Vec<SafetyCase> {
 #[test]
 #[ignore = "manual: external corpus: set MUNUNU_HWMCC_ARRAY_DIR to the HWMCC'20 btor2/array dir; run in mununu-sva"]
 fn wall_class_safety_on_memory() {
-    use mununu_core::adapter::btor2::parser::parse as parse_btor2;
-    use mununu_core::adapter::reach_portfolio::{
-        ReachOutcome, ReachVerdict, decide_reach_owned_only, decide_reach_portfolio,
-    };
     let Some(dir) = std::env::var_os("MUNUNU_HWMCC_ARRAY_DIR") else {
         eprintln!(
             "SKIPPED wall_class_safety_on_memory: set MUNUNU_HWMCC_ARRAY_DIR (HWMCC'20 btor2/array)."
         );
         return;
+    };
+    let rows = safety_cases()
+        .into_iter()
+        .map(|c| {
+            let path = std::path::Path::new(&dir).join(c.file);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: cannot read {}: {e}", c.name, path.display()));
+            (c, text)
+        })
+        .collect();
+    judge_safety_cases(rows);
+}
+
+/// Run `full` and `owned` on each case's model (`SafetyCase`, BTOR2 text with its `bad` node), print
+/// the table, and fail on a lever that contradicts the oracle or a case no lever decides.
+fn judge_safety_cases(rows: Vec<(SafetyCase, String)>) {
+    use mununu_core::adapter::btor2::parser::parse as parse_btor2;
+    use mununu_core::adapter::reach_portfolio::{
+        ReachOutcome, ReachVerdict, decide_reach_owned_only, decide_reach_portfolio,
     };
     fn cell(o: &ReachOutcome) -> String {
         match o.verdict {
@@ -1630,10 +1645,7 @@ fn wall_class_safety_on_memory() {
     println!("{}", "-".repeat(120));
     let mut violations = Vec::new();
     let mut undecided = Vec::new();
-    for c in safety_cases() {
-        let path = std::path::Path::new(&dir).join(c.file);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{}: cannot read {}: {e}", c.name, path.display()));
+    for (c, text) in rows {
         let file = parse_btor2(&text).unwrap_or_else(|e| panic!("{}: parse: {e:?}", c.name));
         let full = decide_reach_portfolio(&file);
         let owned = decide_reach_owned_only(&file, 60_000);
@@ -1685,8 +1697,65 @@ fn wall_class_safety_on_memory() {
     );
     assert!(
         undecided.is_empty(),
-        "no lever decides these safety-on-memory cases (marginal-reach regression): {undecided:?}"
+        "no lever decides these safety cases (marginal-reach regression): {undecided:?}"
     );
+}
+
+// ---- Safety on two independent clocks (mununu#1487) ---------------------------------------------
+// A model with one free tick per clock: on each step any subset of the clocks ticks, so a clock can
+// stand still for ever and the diameter grows with the interleavings. Every other case in this file
+// has one clock that ticks on every step.
+
+/// The ticked lift of a depth-8 Gray-pointer FIFO. Recipe and oracle: PROVENANCE.md.
+const TWO_CLOCK_FIFO: &str = include_str!("fixtures/wall_classes/two_clock_fifo.btor");
+
+/// The model with the negation of its node `ok` as the one `bad`.
+fn with_bad_not(btor2: &str, ok: &str) -> String {
+    let id = btor2
+        .lines()
+        .find(|l| l.split_whitespace().last() == Some(ok))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("the fixture names `{ok}`"));
+    let next = 1 + btor2
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.parse::<u64>().ok())
+        .max()
+        .expect("the fixture has nodes");
+    // Sort 1 is `bitvec 1` in the fixture.
+    format!("{btor2}{next} not 1 {id}\n{} bad {next}\n", next + 1)
+}
+
+/// The reach-portfolio levers on the two-clock model, judged against an explicit-state search of
+/// the RTL made outside mununu.
+#[test]
+#[ignore = "manual: runs the whole reach portfolio; run in mununu-sva"]
+fn wall_class_safety_on_two_clocks() {
+    let oracle_by = "explicit-state search of the RTL, outside mununu";
+    let rows = [
+        ("no_overflow", "mununu_tick_ok0", Oracle::Holds),
+        ("level_8_is_full", "mununu_tick_ok1", Oracle::Holds),
+        ("level_0_is_empty", "mununu_tick_ok2", Oracle::Holds),
+        ("gray_step", "mununu_tick_ok3", Oracle::Holds),
+        ("level_below_8", "mununu_tick_ok4", Oracle::Violated),
+        ("full_is_level_8", "mununu_tick_ok5", Oracle::Violated),
+    ]
+    .into_iter()
+    .map(|(name, ok, oracle)| {
+        let class = match oracle {
+            Oracle::Holds => "two-clock-safety/HOLDS",
+            _ => "two-clock-safety/VIOLATED",
+        };
+        let case = SafetyCase {
+            name,
+            class,
+            file: "two_clock_fifo.btor",
+            oracle,
+            oracle_by,
+        };
+        (case, with_bad_not(TWO_CLOCK_FIFO, ok))
+    })
+    .collect();
+    judge_safety_cases(rows);
 }
 
 // ---- Response properties: l2s and the k-liveness fallback (mununu#1145) -------------------------
@@ -1946,7 +2015,10 @@ fn response_cases() -> Vec<ResponseCase> {
 /// change of mununu#1210 (debug build, `mununu-sva`, 504 s): l2s decides `hs_midsq32_n10` and
 /// `hs_stall_fair_midsq32_n10` (holds, 1 s each) and `hs_stall_midsq32_n10` (violated, 0 s);
 /// `hs_gated_midsq32_n10` is the one row the fallback proves and l2s does not (61 s), and
-/// `hs_midsq32_n200` stays undecided on both.
+/// `hs_midsq32_n200` stays undecided on both. Measured again 2026-12-31 on `23249674` plus the
+/// change of mununu#1211 (the first three bounds before l2s; 444 s): the `shipped` column proves
+/// the gated row at `k=15` in 2 s (was 61 s), names k-liveness on every holding row, and takes
+/// 1 s on the two violated rows.
 #[test]
 #[ignore = "manual: the response levers on the timed-handshake family; an undecided column waits out its 60 s member budgets, about 16 min in all; run with --ignored --nocapture in mununu-sva"]
 fn response_fallback_marginal_reach() {
@@ -2081,4 +2153,204 @@ fn response_fallback_marginal_reach() {
          marginal reach. Either l2s now decides the multiplier rows (then the fallback needs a \
          new class representative or is retired), or the fallback lost its proof."
     );
+}
+
+/// MEASUREMENT for mununu#1211 — the first three bounds of the k-liveness ladder, as the response
+/// verbs run them before l2s: what they prove and what they cost on every response row, the rows
+/// l2s decides at once among them (a violated row is where an early step can only cost). Under a
+/// 3 s and a 10 s limit, beside l2s alone capped at 60 s. Measured 2026-12-31, debug build in
+/// `mununu-sva`, 141 s: the gated row is proved in 1.7 s (l2s: undecided at 60 s); the holding
+/// rows take 0.7–1.0 s (l2s: 0.5–1.2 s); the violated rows 0.6–0.7 s (l2s: 0.3 s); the two limits
+/// give the same times.
+#[test]
+#[ignore = "manual: timing of an early k-liveness ladder on the timed-handshake family; run with --ignored --nocapture in mununu-sva"]
+fn response_early_ladder_cost_1211() {
+    use mununu_core::adapter::liveness_rescue::{
+        LivenessVerdict, response_liveness_rescue_under_fairness_cancellable,
+    };
+    use mununu_core::adapter::reach_portfolio::ReachMembers;
+    use mununu_core::adapter::run_budget::{self, Budget, SetBy};
+    use std::time::Instant;
+    let request = parse_response_atom("pending == 1").expect("request atom");
+    let grant = parse_response_atom("ack == 1").expect("grant atom");
+    println!(
+        "\n{:26} {:10} {:34} {:34} {:20}",
+        "case", "oracle", "k<=15, 3s", "k<=15, 10s", "l2s (60s cap)"
+    );
+    for c in response_cases() {
+        let model = timed_handshake(c.n, c.beside, c.stall, c.gated);
+        let fair: Vec<_> = c
+            .fair
+            .iter()
+            .map(|s| parse_response_atom(s).expect("fairness atom"))
+            .collect();
+        let fair_tuples: Vec<_> = fair
+            .iter()
+            .map(|a| (a.signal.as_str(), a.op, a.value))
+            .collect();
+        let early = |ms: u64| {
+            let budget = Budget::child(&run_budget::current(), Some(ms), SetBy::Mununu);
+            let _guard = run_budget::enter(&budget);
+            let t = Instant::now();
+            let ladder = mununu_core::adapter::liveness_rescue::response_kliveness_over(
+                &model,
+                &request,
+                &grant,
+                &fair_tuples,
+                false,
+                None,
+                &mununu_core::adapter::btor2::kliveness_monitor::KLIVENESS_WIDTHS[..3],
+            );
+            let secs = t.elapsed().as_secs_f64();
+            match ladder {
+                KlivenessLadder::Holds { bound, members } => {
+                    format!("H[{bound} {}] {secs:.1}s", members.join("+"))
+                }
+                KlivenessLadder::Undecided { tried, .. } => {
+                    format!("- {secs:.1}s ({})", tried.join(", "))
+                }
+                KlivenessLadder::Failed(note) => format!("FAILED {note}"),
+            }
+        };
+        let e3 = early(3_000);
+        let e10 = early(10_000);
+        // l2s alone, capped at 60 s so the undecided rows do not wait out every member.
+        let budget = Budget::child(&run_budget::current(), Some(60_000), SetBy::Mununu);
+        let guard = run_budget::enter(&budget);
+        let t = Instant::now();
+        let (l2s, _) = response_liveness_rescue_under_fairness_cancellable(
+            &model,
+            &request,
+            &grant,
+            &fair,
+            false,
+            None,
+            ReachMembers::ALL,
+        )
+        .expect("the l2s monitor builds");
+        let l2s_cell = format!(
+            "{} {:.1}s",
+            match l2s {
+                LivenessVerdict::Holds => "H",
+                LivenessVerdict::Violated => "V",
+                LivenessVerdict::Inconclusive => "-",
+            },
+            t.elapsed().as_secs_f64()
+        );
+        drop(guard);
+        println!(
+            "{:26} {:10} {:34} {:34} {:20}",
+            c.name,
+            format!("{:?}", c.oracle),
+            e3,
+            e10,
+            l2s_cell
+        );
+    }
+}
+
+/// mununu#1227 — where the experimental abstract IC3 engine (`btor2 verify --engine ic3`) stops
+/// on the matrix, and with which reason, beside the reach portfolio's verdict on the same model.
+///
+/// The matrix's cases are not safety questions, so each is read as the safety question the
+/// k-liveness rung asks of it (the commit-and-count monitor at 1 and 4 counter bits), and the
+/// small in-repo safety models are added. Prints one row per model; asserts only that the
+/// engine never contradicts the portfolio.
+///
+/// engine: abstract IC3 over predicate abstraction (z3 frame queries, cvc5 interpolation) —
+/// role: subject; reach portfolio — role: oracle.
+#[test]
+#[ignore = "manual: a hand-run measurement of the experimental ic3 engine's abstentions (mununu#1227)"]
+fn abstract_ic3_abstentions_1227() {
+    use mununu_core::adapter::btor2::kliveness_monitor::emit_response_kliveness_monitor;
+    use mununu_core::adapter::reach_portfolio::{ReachVerdict, decide_reach_portfolio};
+    use mununu_core::adapter::recoverability::{SafetyEngine, verify_safety_with_engine};
+    use std::time::{Duration, Instant};
+
+    let mut models: Vec<(String, String)> = Vec::new();
+    let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for f in [
+        "btor2/safety_demo.btor",
+        "btor2/btor2tools_suite/twocount2c.btor2",
+        "btor2/btor2tools_suite/twocount2.btor2",
+        "btor2/btor2tools_suite/count2.btor2",
+        "btor2/btor2tools_suite/noninitstate.btor2",
+        "btor2/btor2tools_suite/twocount32.btor2",
+        "btor2/btor2tools_suite/ponylink-slaveTXlen-sat.btor2",
+        "btor2/btor2tools_suite/count4.btor2",
+        "btor2/btor2tools_suite/recount4.btor2",
+        "btor2/btor2tools_suite/factorial4even.btor2",
+        "verify/bench_predicate_image_a4/adversarial/cap_overflow.btor",
+        "verify/bench_predicate_image_a4/adversarial/sparse_predicates.btor",
+    ] {
+        let text = std::fs::read_to_string(examples.join(f)).expect("the example reads");
+        models.push((f.rsplit('/').next().unwrap_or(f).to_string(), text));
+    }
+    for w in [1, 4] {
+        for c in cases() {
+            let pins: Vec<(String, u64)> = c.pin.iter().map(|(n, v)| (n.to_string(), *v)).collect();
+            let model = pin_inputs_to_constants(c.btor2, &pins).0;
+            let good = parse_response_atom(c.target).expect("the target is an atom");
+            let ante = good.negated();
+            if let Ok(m) = emit_response_kliveness_monitor(
+                &model,
+                (ante.signal.as_str(), ante.op, ante.value),
+                (good.signal.as_str(), good.op, good.value),
+                &[],
+                !c.pin.is_empty(),
+                w,
+            ) {
+                models.push((format!("{} w{w}", c.name), m));
+            }
+        }
+        for c in response_cases() {
+            let atom = |s: &str| parse_response_atom(s).expect("an atom");
+            let (ante, cons) = (atom("pending == 1"), atom("ack == 1"));
+            let fair: Vec<_> = c.fair.iter().map(|s| atom(s)).collect();
+            let fair: Vec<_> = fair
+                .iter()
+                .map(|a| (a.signal.as_str(), a.op, a.value))
+                .collect();
+            let m = emit_response_kliveness_monitor(
+                &timed_handshake(c.n, c.beside, c.stall, c.gated),
+                (ante.signal.as_str(), ante.op, ante.value),
+                (cons.signal.as_str(), cons.op, cons.value),
+                &fair,
+                false,
+                w,
+            )
+            .expect("the monitor builds");
+            models.push((format!("{} w{w}", c.name), m));
+        }
+    }
+    let mut contradictions = Vec::new();
+    for (name, model) in models {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let subject = model.clone();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(verify_safety_with_engine(&subject, SafetyEngine::Ic3));
+        });
+        let answer = rx.recv_timeout(Duration::from_secs(120));
+        let took = started.elapsed().as_secs_f64();
+        let oracle = mununu_core::adapter::btor2::parser::parse(&model)
+            .map(|f| decide_reach_portfolio(&f).verdict)
+            .expect("the model parses");
+        let (cell, reason) = match &answer {
+            Ok(Ok((v, detail))) => (format!("{v:?}"), detail.clone().unwrap_or_default()),
+            Ok(Err(e)) => ("refused".to_string(), e.clone()),
+            Err(_) => ("no answer".to_string(), "120 s".to_string()),
+        };
+        println!("{name:36} ic3 {cell:10} {took:6.1}s  portfolio {oracle:?}  :: {reason}");
+        if let Ok(Ok((v, _))) = &answer
+            && matches!(
+                (v, oracle),
+                (PropertyVerdict::Holds, ReachVerdict::Reachable)
+                    | (PropertyVerdict::Violated, ReachVerdict::Unreachable)
+            )
+        {
+            contradictions.push(name);
+        }
+    }
+    assert!(contradictions.is_empty(), "{contradictions:?}");
 }

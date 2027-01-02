@@ -1611,6 +1611,67 @@ context test {
     );
 }
 
+/// mununu#1507 — the parity game reads a modality guard's names and the formula's atoms as the
+/// evaluator does. A guard over a declared predicate used to keep no step (`[req_next = {q}]
+/// false` was realizable), and a comparison was false everywhere, so its negation was realizable.
+#[test]
+fn x1507_a_parity_game_controller_reads_guard_names_and_comparisons_as_the_evaluator_does() {
+    use mununu_core::context::{ControllerMode, ControllerSynthesisOptions};
+
+    let model = |body: &str| {
+        format!(
+            r#"
+context test {{
+    alphabet {{ label go; }}
+    automata {{
+        automaton M {{
+            variables {{ var n : i64 = 0; }}
+            states {{ state S0 initial; state S1; }}
+            transitions {{
+                transition S0 -> S1 on label go guard n < 2 effects {{ n = 2; }};
+                transition S1 -> S1 on label go;
+            }}
+            predicates {{ predicate q = state S1; }}
+        }}
+    }}
+    mu_formulas {{ formula p {{ over M; body = {body}; }} }}
+}}
+"#
+        )
+    };
+    for (body, realizable) in [
+        ("[ (req_next = {q}) ] false", false),
+        ("< (req_next = {q}) > true", true),
+        ("[ (forb_next = {q}) ] false", true),
+        ("[] (n == 2)", true),
+        ("[] (!(n == 2))", false),
+    ] {
+        let doc = context_dsl::parse(&model(body)).unwrap();
+        let realized = context_dsl::realize_context(&doc, &[]).unwrap();
+        let formula = realized.formulas.get("p").unwrap();
+        let env = realized.environment_for("M");
+        for mode in [ControllerMode::Projection, ControllerMode::ParityGame] {
+            let synthesis = realized
+                .context
+                .synthesise_controller_with_options(
+                    "M",
+                    &formula.formula,
+                    &env,
+                    ControllerSynthesisOptions {
+                        evaluation: None,
+                        diagnostics: None,
+                        minimize: false,
+                        extract_strategy: false,
+                        mode: Some(mode),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{mode:?} {body}: {e}"));
+            assert_eq!(synthesis.realizable, realizable, "{mode:?}: {body}");
+        }
+    }
+}
+
 /// On an unrealizable safety formula (referencing an unreachable nu region),
 /// ParityGame mode reports unrealizable.
 #[test]

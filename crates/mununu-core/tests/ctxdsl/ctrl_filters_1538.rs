@@ -158,7 +158,7 @@ fn model(bits: u32, stay: bool) -> (Model, Environment) {
 }
 
 fn eve_wins(formula: &Formula, clts: &Model, env: &Environment) -> bool {
-    let game = build_parity_game(formula, clts, env);
+    let game = build_parity_game(formula, clts, env).expect("a game");
     let root = game.position_idx[&Position {
         state: 0,
         node: game.formula.root(),
@@ -338,5 +338,80 @@ fn x1538_a_controller_for_a_filtered_box_answers_the_environment_too() {
             !answers.contains_key(&format!("{name}: unknown")),
             "{answers:#?}"
         );
+    }
+}
+
+/// mununu#1507 — a name no predicate has is refused in each of the four filters of a player's
+/// guard, by every reader and every way of building a controller; it used to match nothing, and
+/// the guard then asked nothing. The controls: the same guards over `w`, which the model has.
+#[test]
+fn x1507_a_name_no_predicate_has_is_refused_in_each_filter_of_a_ctrl_guard() {
+    let modes = [
+        None,
+        Some(ControllerMode::Projection),
+        Some(ControllerMode::Functional),
+        Some(ControllerMode::Permissive),
+        Some(ControllerMode::SignatureMemory),
+        Some(ControllerMode::ProductGame),
+        Some(ControllerMode::ParityGame),
+    ];
+    // `u` into `good_w`, `c` into `good`.
+    let (clts, env) = model(0b0000_0010_0001, true);
+    let context = Context::builder()
+        .register_clts("P", clts.clone())
+        .finish_with_checks()
+        .expect("a context");
+    for filter in ["req_cur", "forb_cur", "req_next", "forb_next"] {
+        for player in ["controllable", "environment"] {
+            for (open, close) in [("[", "]"), ("<", ">")] {
+                for (name, known) in [("w", true), ("wz", false)] {
+                    let text = format!("{open}(ctrl = {player}, {filter} = {{{name}}}){close} p");
+                    let formula = parser::parse(&text).expect("parses");
+                    let mut answers: Vec<(String, Result<(), String>)> = vec![
+                        (
+                            "2-valued".into(),
+                            evaluate(&formula, &clts, &env)
+                                .map(drop)
+                                .map_err(|e| e.to_string()),
+                        ),
+                        (
+                            "3-valued".into(),
+                            evaluate_tri(&formula, &clts, &env)
+                                .map(drop)
+                                .map_err(|e| e.to_string()),
+                        ),
+                        (
+                            "game".into(),
+                            build_parity_game(&formula, &clts, &env)
+                                .map(drop)
+                                .map_err(|e| e.to_string()),
+                        ),
+                    ];
+                    for mode in modes {
+                        let synthesis = context.synthesise_controller_with_options(
+                            "P",
+                            &formula,
+                            &env,
+                            ControllerSynthesisOptions {
+                                mode,
+                                ..Default::default()
+                            },
+                        );
+                        answers.push((
+                            format!("synthesis {mode:?}"),
+                            synthesis.map(drop).map_err(|e| e.to_string()),
+                        ));
+                    }
+                    for (reader, answer) in answers {
+                        match answer {
+                            Ok(()) => assert!(known, "{reader} answers {text}"),
+                            Err(why) => {
+                                assert!(!known && why.contains("wz"), "{reader} on {text}: {why}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

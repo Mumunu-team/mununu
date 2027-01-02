@@ -56,6 +56,7 @@ An entry's heading is `### ` followed by the slug in backticks; the gate reads e
 | a non-`$` cell with no `port_directions` (a `(* mununu_missing_module *)` stub deleted after the snapshot) | a black box: refused by default naming the cell (was a silent root — the case of mununu#1148); under the opt-in it lifts with the same note | mununu#1148 |
 | a non-`$` cell with `port_directions` (a hand-written fixture; no lift path found that produces it) | a black box, as above | mununu#1148 |
 | the other edge of a net already used as a clock | its own domain | mununu#758 |
+| several top-level inputs, one edge of each, on `sv verify-auto` | not merged and not refused: each clock has a free tick of its own, and every row samples on the clock it is written on (`per_clock_lift`; note `clocks-tick-independently`). What a HOLDS did not check (a vacuous antecedent, a constant `disable iff`, a held reset, a stopped register) is asked at the samples of the row's clock: `x1487_what_a_row_does_not_check_is_asked_at_its_samples`, `x1487_a_tie_is_read_on_a_model_with_a_tick_per_clock`. A memory with a write port, a latch, or a clock read as data is refused with that reason. Every other verb refuses as before and names `sv verify-auto`. Enumerating test: `x1487_the_per_clock_decision_covers_every_shape` | mununu#1487 |
 | what the `clock-domains-merged` caveat says a verdict is worth, by what was merged | worded by shape (`MergedClockShape`): several input clocks, a VIOLATED transfers; a derived clock, only if it is a gate; a constant, a clock with no driver in the lifted design, or both edges of one net, neither verdict transfers. The summary, the flag's help, the API field and the docs follow. It said "an under-approximation, a HOLDS does not transfer" for every shape, which reads as "a VIOLATED does". Enumerating test: `x1202_every_clock_root_has_a_merged_shape` (`adapter/lift_decisions.rs`), exhaustive over `ClockRoot` | mununu#1202 |
 | an undriven net | refused by default (`undriven`; was a silent root); under the opt-in the `clock-undriven` note | mununu#1148 |
 | a clock pin tied to a constant (`CLK: ["0"]` — a wire tied low, a sub-instance's clock port tied to `1'b1`) | a domain of its own, named `1'b0` / `1'b1` with one storage cell on it (the first by name): refused by default ("the clock of `q` is tied to constant 0, which has no edge"; it was not a domain at all, so cells with no clock edge lifted as if they ticked, with nothing said); under the opt-in the `clock-constant` note. `sv cdc-lint` names it in a note and says its walk reads those cells as unclocked | mununu#1180 |
@@ -473,9 +474,10 @@ An assumption applied through the signal on `sv verify-recoverability` is also a
 | a solver query child (cvc5, MathSAT) stopped at its query limit — by its own exit (cvc5 `--tlimit`) or by the runner's backstop, which is MathSAT's only limit | one sentence from one function, whichever fired: `<tool> stopped at its <n> ms query limit … — a budget stop, not an interpolation gap`, the fact alone (the caller says what moves the limit: the reach portfolio does for the interpolation member, `budget-remedy-knob`); the backstop arm adds that the child was killed and how long past the limit. Before, the backstop said `<tool> exceeded <n>ms`, and a reply larger than the pipe buffer was read only after the exit | mununu#1129, mununu#1186, mununu#1197 |
 | a member stopped by its caller's flag | the text names no cause: `cancelled by the caller` (the interpolation member's search and its solver child, the exact engine's model). The flag does not say why it went up; the portfolio settles the member from `StopCause`. Before, the interpolation member said "another portfolio member decided first" under a clock stop too | mununu#1186 |
 | a solver child that exits with a failure, dies on a signal, or is stopped by a cancelled run budget | named as such: the status and stderr, the signal, the run-cancelled reason | mununu#1186 |
-| a refinement query gave no predicate (`refine.rs`; asked by the abstract IC3 engine of `btor2 verify --engine ic3`, by the `craig` predicate source of `btor2 cegar`, and by the last-resort predicate discovery of `btor2 verify --engine cube`) — what varies is why, the seven values of `GapKind`: the solver answered (no interpolant; an interpolant outside the predicate grammar), or it did not (not found, stopped at the query limit, failed, cancelled, the query could not be posed) | each query's gap is kept with its kind. The abstract IC3 engine's `detail` says "grammar ceiling" only when every query of the step was answered; otherwise it names the unanswered query (of several, the most telling: cancelled, then solver not found, stopped, failed, not posed) and says which kind of limit it is — the query limits are fixed at their call sites, so a stop at one is a mununu limitation with the portfolio as the way out, not a budget to raise. The `craig` source warns once per kind per run and refines that iteration with `wp`; its start-of-run check looks for MathSAT, the solver it runs (it looked for cvc5). The cube's `detail` carries the discovery's stop, and on a definite verdict says the verdict does not rest on it. Before, a stop read as a grammar ceiling (IC3), as nothing (`craig`, the cube) | mununu#1188 |
+| a refinement query gave no predicate (`refine.rs`; asked by the abstract IC3 engine of `btor2 verify --engine ic3`, by the `craig` predicate source of `btor2 cegar`, and by the last-resort predicate discovery of `btor2 verify --engine cube`) — what varies is why, the seven values of `GapKind`: the solver answered (no interpolant; an interpolant outside the predicate grammar), or it did not (not found, stopped at the query limit, failed, cancelled, the query could not be posed) | each query's gap is kept with its kind. The abstract IC3 engine's `detail` says "grammar ceiling" only when every query of the step was answered; otherwise it names the unanswered query (of several, the most telling: cancelled, then solver not found, stopped, failed, not posed) and says which kind of limit it is — the query limits are fixed at their call sites, so a stop at one is a mununu limitation with the portfolio as the way out, not a budget to raise. The `craig` source warns once per kind per run and refines that iteration with `wp`; its start-of-run check looks for MathSAT, the solver it runs (it looked for cvc5). The cube's `detail` carries the discovery's stop, and on a definite verdict says the verdict does not rest on it. Before, a stop read as a grammar ceiling (IC3), as nothing (`craig`, the cube); the abstract IC3 engine also asked one query about a single step, which could rule nothing out (each step of an abstract counterexample is realizable by construction) and whose repeated predicate ended the refinement as a grammar ceiling before the path was interpolated — removed, only the path is interpolated (mununu#1227) | mununu#1188, mununu#1227 |
 | the bounded counterexample check of the abstract IC3 engine ends in an error (`btor2 verify --engine ic3`; both of the engine's drivers) — what varies is the error, the four values of `BmcError` | the engine still refines (a `violated` needs a concrete counterexample and a `holds` the re-verified invariant, so nothing rests on the check that did not answer), and an abstention that follows says, after its own reason, that the check did not answer, how often, and the first error. Before: the error was dropped, and the abstention named the refinement alone | mununu#1224 |
 | the encoder refuses an operator (`EncodeError::UnsupportedOperator`), reported by any of its callers: the may-edge inference, a refinement query, the abstract IC3 engine, the interpolation member, native BMC | the error states the fact (the node, the operator, a mununu limitation); the caller's own reason says what follows. Before: every caller's text ended with "the sampling may-inference still runs" | mununu#1228 |
+| a query that takes bit-vectors only meets a memory (`EncodeError::ArraySortUnsupportedInBvOnly`) — what varies is the caller: a refinement query, the abstract IC3 engine, the interpolation member, the predicate image; the bounded model checker reads memories and does not meet it | a mununu limitation, for every caller, since those queries are bit-vector only whatever the design holds; `btor2 verify --engine ic3` adds the portfolio as the way out. Before: every text called it a mununu defect and asked for a report | mununu#1227 |
 | the cube returns `unknown` for a reason of its own (`btor2 verify --engine cube`, CLI and API) — what varies is the reason, the three values of `CubeUnknown`: its refinement loop errored, it withheld a `violated` on a design with `constraint` lines, its abstraction does not decide the property at the start states | each is a sentence of `detail`, with what `btor2 verify` offers instead; a stopped discovery is added to it, not put in its place. Pinned by `x1225_every_unknown_of_the_safety_cube_has_a_reason` (every verdict, with and without constraint lines) and `x1225_a_violation_withheld_under_a_constraint_says_so` | mununu#1225 |
 | the `verify` project flow's safety-cube rows — what varies is how a source ends: a verdict, an `unknown` or `skipped` row, a source the pass cannot run on (an unreadable file, no `bad` property, an unreadable `resets`, a failed toolchain, no assertion) | every row has a `reason` when it is `unknown` or `skipped`; a source the pass cannot run on has one `skipped` row where it had none; an `sv-yosys` source's run notes are in `safety_cube_notes`. Pinned by `safety_cube_pass_gives_a_skipped_row_with_a_reason_to_a_source_it_cannot_run`; the `sv-yosys` half needs slang and is pinned in the image by `e2e_sv_safety_cube_reports_slang_sva_verdict` (a decided row, the notes, a refused source) | mununu#1225, mununu#1343 |
 | the recoverability ladder's refinement-loop error, and the refined verb's dropped error (`verify-recoverability`, with and without `--refine`) | open: `unknown` with no reason (mununu#1384) | — |
@@ -1049,7 +1051,7 @@ The seams and controls:
 | a formula that names a state by its own name in the source (`over_limit`) where the adapter names it by its path (`system_budget_over_limit`) | refused, as any unknown predicate is, and the refusal lists the states of the target and of its members whose name holds the predicate as a whole word. The shipped XState example used the short name (and an inverted modality); it uses the path name now | mununu#1307 |
 | a "fixed" model whose formulas name the state the fix removed (the two `cve_2026_25536_*_fixed` models) | the state is declared and nothing leads to it, so the same formulas read on both variants: the isolation property holds at the initial state of the fixed model and fails on the vulnerable one | mununu#1307 |
 | a composed model whose members never leave their initial state, so a safety property holds on nothing it talks about (`handoff_protocol.ctxdsl`: a label in three alphabets that two members could never take together) | rewritten so each agent works and hands off; three reachability formulas ship beside `mutex`, and `context eval --sanity` on the composition is clean. The verdict of a formula over unreachable states is not flagged by `context eval` without `--sanity` | mununu#1308 |
-| committed extractor output (`codesign_nrf52_twim_i2c/firmware*.ctxdsl`) | regenerated with clang 17.0.6 and it parses (the driver's `controllable` block lacked `label`); it does not load as a model: two functions write one register and each automaton declares the write controllable. Open, listed in the test with the issue | mununu#1361 (open: the form of a multi-function extraction is to be decided) |
+| committed extractor output (`codesign_nrf52_twim_i2c/firmware*.ctxdsl`) | regenerated with clang 17.0.6 and it parses (the driver's `controllable` block lacked `label`); since mununu#1361 the entry points are one `Driver` automaton (the maintainer's rule of 2026-12-30), regenerated, and the two files load; they are off the test's list | mununu#1405, mununu#1361 |
 | the composition of an XState machine's parallel regions and variable automata | interleaving (`asynchronous`), the founder's rule of 2026-12-22: one event per step. It was synchronous, every member moving at every step: two regions with no event in common had only joint steps, a region waiting for an event the other did not offer froze the machine (one reachable state), and a guarded transition in any composition was refused as a dead synchronisation vector | mununu#1362 |
 | the same, an event one region names | moves that region alone | mununu#1362 |
 | the same, an event two regions name, in a state where a region takes it unguarded | the regions that take it move together | mununu#1362 |
@@ -1064,6 +1066,23 @@ The seams and controls:
 | the other examples that are not models (SystemVerilog outside a project, extraction specs, scripts) | not loaded by the test: open | — |
 
 **Enumerating test:** `every_shipped_example_model_loads` (`mununu-cli/tests/cli_session.rs`) over every model file; `x1408_the_codesign_uart_transcripts_record_what_the_tool_gives` and `x1408_the_bare_diamond_asks_for_a_path_and_the_scoped_one_for_a_strategy` (same file) for the transcripts and the diamonds; the seams are `x1307_a_property_with_no_target_is_over_the_whole_system` (`adapter/emit.rs`, every shape of source), `x1362_a_region_ignores_a_shared_event_it_has_no_transition_on` and `x1362_a_context_variable_is_free_and_not_the_controllers` (`adapter/xstate/mod.rs`, the cases of an event in a state), `x1362_xstate_parallel_regions_interleave_and_ignore_an_event_they_do_not_take` (`cli_session.rs`, the steps of the realised model), `x1307_a_parallel_machine_translates_the_same_way_every_time_over_its_composition` (`adapter/xstate/mod.rs`, 24 translations of the shipped machine) and `x1307_an_unknown_predicate_lists_the_states_named_like_it` (`context_dsl/realize.rs`).
+
+### `refusal-wider-than-its-cause`
+
+**What varies:** what is wrong with one formula of a CTXDSL document, and who reads the document. A refusal that belongs to one formula ended the run for every other formula of the file.
+
+| Case | Behaviour | Landed |
+|---|---|---|
+| an `ltl` formula outside the translated fragment, over every path or over the fair ones | refused alone (`RealizedContext::refused_formulas`); the document's other formulas are usable | mununu#1437 |
+| a formula over a `fairness weak;` composition together with other automata | the same | mununu#1437 |
+| `eltl` | every `eltl` formula translates | already correct |
+| a mistake: a syntax error, an unknown predicate, an unknown template or a bad argument, a name used twice | refuses the document: the file has to be corrected, and reading on would answer about a file its author did not mean | as intended (`x1437_a_mistake_in_a_formula_still_refuses_the_file`) |
+| a reader that names the formula (`context eval` / `synth` / `graph --counterstrategy`, `codesign verify`, their routes) | goes through `RealizedContext::formula`: the reason, never "unknown formula" | mununu#1437 |
+| a reader that asks for every formula (`POST /context/eval` without `formula`, the MCP tool) | a `400` naming each refused one and the names that can be asked for | mununu#1437 |
+| a reader that lists (`context summarize`, `merge`, the summary and graph routes) | lists the refused ones with the reason; a declared controller over one has no graph | mununu#1437 |
+| a property of a `verify` project outside the fragment | ends the run, as every property that cannot be evaluated does; the error names the property | open |
+
+**Enumerating test:** `x1437_a_formula_outside_the_fragment_is_refused_alone` (`context_dsl/realize.rs`) for the causes, `x1437_every_context_route_answers_beside_a_refused_formula` (`api/handlers.rs`) and `x1437_every_context_verb_answers_beside_a_refused_formula` (`mununu-cli/tests/cli_session.rs`) for the readers.
 
 ### `alarm-is-final`
 
@@ -1257,11 +1276,13 @@ The seams and controls:
 | an extraction asked for automata (`--synthesize-automaton` with a register map) that gives none | a warning in the extraction's `warnings` (and on stderr; an error under `--strict`): the functions, and that none accesses a register of the map (was: an empty model, exit 0) | mununu#1361 |
 | the driver over the entry points (`--driver-mode`) | its `controllable` block writes `label <name>;` (was: bare names, so every driver-mode output failed to parse) | mununu#1361 |
 | the composition block of a firmware with an `@mununu_isr` function | written in the form the parser reads, `composition { asynchronous Codesign { members [...]; } }` (was: a `compositions { composition … }` block that is no CTXDSL) | mununu#1361 |
-| two functions that write one register, under `--driver-mode` | each function's automaton declares the write controllable, and the realiser refuses the model (one owner per controllable label): open | mununu#1361 (open) |
+| two or more entry points under `--driver-mode` | ONE automaton, `Driver`: `Idle`, and each function's accesses as a path from `Idle` and back; the functions have no automaton of their own, so each write label has one owner and the output loads (was: one automaton per function plus a `call_`/`return_` dispatcher nothing synchronised with; two functions writing one register gave a model the realiser refuses) | mununu#1361 |
+| two functions that write one register, without `--driver-mode` | one automaton each, as before (each loads alone); a `SharedWriteLabel` warning names the label, the automata and `--driver-mode` (an error under `--strict`) | mununu#1361 |
+| an interrupt handler that writes a register the driver (or another handler) writes | kept apart from the driver and composed beside it; the same warning, saying there is no setting for it — open, a mununu limitation | mununu#1361 |
 | a non-volatile access to a register (a firmware that does not declare its registers `volatile`) | not an access to the extraction, and nothing says so: open | — |
 | IR at `-O1` and above (metadata after the alignment) | not run by either surface (`-O0` is fixed); open for a hand-supplied `--clang-arg` | — |
 
-**Enumerating test:** `x1405_every_form_of_a_volatile_access_is_read_or_reported` (`codesign/c_extract_llvm.rs`, the forms), `x1405_every_form_of_a_state_marker_names_its_state_or_is_reported` (the markers, on clang 17's text for a Linux and an MSVC target), `x1405_ir_with_typed_pointers_is_refused_naming_the_compiler` (the reproducer, on clang 10's text), `x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted` (`verify/orchestrator.rs`, the seam to the assembler), `x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl` (each fragment parses back), and `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` for the two shipped projects on whatever clang the host has.
+**Enumerating test:** `x1361_a_driver_is_one_automaton_and_every_label_has_one_owner` (the driver, the handler beside it, and the per-function output with its warning), `x1405_every_form_of_a_volatile_access_is_read_or_reported` (`codesign/c_extract_llvm.rs`, the forms), `x1405_every_form_of_a_state_marker_names_its_state_or_is_reported` (the markers, on clang 17's text for a Linux and an MSVC target), `x1405_ir_with_typed_pointers_is_refused_naming_the_compiler` (the reproducer, on clang 10's text), `x1405_a_firmware_with_no_automaton_is_refused_saying_what_was_extracted` (`verify/orchestrator.rs`, the seam to the assembler), `x1361_every_fragment_the_extraction_writes_parses_as_ctxdsl` (each fragment parses back), and `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` for the two shipped projects on whatever clang the host has.
 
 ### `replay-start-state`
 
@@ -1275,7 +1296,7 @@ The seams and controls:
 | a register with a declaration initialiser | the simulator runs the initialiser; compared | already correct |
 | a register nothing initialises (the model starts it at any value), no reset declared or one that does not reach it | the trace's start value is written into it, the design settled, then compared; the bench prints how many it wrote (was: compared against the simulator's power-up value) | mununu#1347 |
 | the same, wider than 64 bits or with a name the bench cannot spell | not written; listed in `skipped` with that reason | mununu#1347 |
-| a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the trace has no value for it: open | mununu#1369 |
+| a register behind an asynchronous reset the run did not declare (its name is on the reset mux, mununu#1346) | the path lists it under the model's name with its start value (mununu#1459); when the property reads the design's name for it, the bench writes the register from that signal at step 0 (mununu#1475); when it does not, the bench has no name to write: a mununu limitation | mununu#1475 |
 | a register inside a generate loop or under an instance of an instance array | read through Verilator's name for the scope and compared (was: called "not an RTL signal", never compared) — see `replay-result-reading` | mununu#1207 |
 | a memory's words | open: not listed by the free-start pass as registers | — |
 
@@ -1304,6 +1325,11 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | at least one comparison, none disagrees, the row's assertion fails | `match`, `assertion: "fired"` | already correct; the field is mununu#1255 |
 | the same, and no assertion fails, on a violated `assert` of the design with a finite path | `match`, `assertion: "not-fired"`, a `note` that says the replay cannot tell a run the design does not have from an assertion Verilator does not check (was: a plain `match`) | mununu#1255 |
 | the same, and an assertion fails at another source line | `match`, `assertion: "another-fired"`, a `note` | mununu#1255 |
+| another assertion fails at an earlier step (default action, `$error`, `$stop`, `$finish`), then the row's own on the last | `match`, `assertion: "fired"` (was: Verilator stopped at the first failure and the row was `unavailable`). The earlier failure is in the log | mununu#1543 |
+| another assertion fails at an earlier step with `$fatal` | `unavailable`; the reason shows Verilator's line for it | mununu#1543 |
+| two assertions fail on the last step, the row's own second | `fired` (was: `another-fired`, Verilator stopped at the first) | mununu#1543 |
+| the row's own assertion has `else $fatal` | `fired` (was: `another-fired`, the `%Fatal:` prefix hid the location) | mununu#1543 |
+| the row's own assertion has `else $stop`, `else $finish` or another action that prints nothing | `not-fired`, with the `note` that says what that leaves open | open by design: Verilator prints no line to read |
 | no comparison at all | `nothing-compared` with a `note` (was: `match` with `checks: 0`) | mununu#1207 |
 | a comparison disagrees | `mismatch` with the first difference; `assertion` as seen | already correct |
 | a row with no assertion to expect: an annotation, a template row, a `cover`, a lasso | no `assertion` field; `match` means the registers | already correct |
@@ -1311,7 +1337,7 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | an assertion Verilator compiles out or does not support | not told apart from "did not fire": open, the note names both | — |
 | the row's assertion found by its source line when the report has none for the row | any failing assertion counts as the row's: open | — |
 
-**Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, eleven cases) in `adapter/verilator/replay.rs`; `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
+**Enumerating test:** `x1207_every_kind_of_cell_name_is_read_or_left_out_with_a_true_reason` (the names, the bench's text and the save file) and `x1207_x1255_a_replay_says_what_it_compared_and_whether_the_assertion_fired` (the evidence, fifteen cases) in `adapter/verilator/replay.rs`; `e2e_x1543_another_assertion_failing_earlier_does_not_end_the_replay` (what stops the simulation, five actions, under Verilator); `e2e_x1207_registers_under_generate_scopes_are_replayed_on_the_rtl` (`api/handlers.rs`: a nested generate loop and an instance array through `sv/verify-auto` and Verilator).
 
 ### `replay-bench-compile`
 
@@ -1357,9 +1383,22 @@ The evidence of a row (`ReplayResultView::from_run`, `trace.rs` — the one plac
 | a bare name that is a variable whose value is 0 or 1 at every state (the surfaced signal above, a 1-bit register of a lift, an `i64` flag of an unrolled CTXDSL automaton, a hand-written `valuations` key) | read as `name == 1`; bound even when it is 1 nowhere, so a reachability over it is VIOLATED, not refused. A state's name comes first | mununu#1400 |
 | … a variable that takes another number, or whose values are names (`T` / `F`, an enum's) | refused as before; the message now shows what to write (`cnt == 5`, `sel_T`) | mununu#1400 |
 | the six shipped projects whose properties read an OUTPUT port (`r46_*`, `m3_clustered_coi_csrng_pair`) | give the verdicts their READMEs state, as written | mununu#1400 |
+| a name in a modality guard (`req_cur` / `forb_cur` / `req_next` / `forb_next`), by reader: the evaluator (2-valued, 3-valued, with witnesses), the parity-game controller, the enumerated symbolic model | the atom of that name, by the atom's own lookup (`EvalContext::lookup_predicate`), bound once when the evaluation starts. Was matched against the states' variable set, which the lifts and a declared `predicate` leave empty: `[req_next = {q}] φ` held everywhere and `<req_next = {q}> φ` nowhere. A name only some states carry in their variable set is still read there | mununu#1507 |
+| … the predicate-cube engine (`--engine symbolic`) | already read as the atom | already correct |
+| … a name the model does not have | refused, with the model's predicates listed: when the document is loaded, or by the evaluation, on every reader above. Was a guard that kept no step | mununu#1507 |
+| … a predicate the abstraction leaves undecided at some state | refused, with the formula to write (`[] (!(q) \|\| φ)`), which carries the undecided value | refused (mununu#1507) |
+| … a register or signal of a `sv verify-auto` formula | seeds the predicate cube as the atom does | mununu#1507 |
+| … the exact engine | refuses the guard (labels, predicates and step bounds) | already correct |
+| a guard of several parts written without parentheses (`[ labels = {a}, req_next = {q} ] φ`) | refused by the parser, which shows the form with parentheses. The parts after the first were dropped, or read as names of the first set (`q}`, `=`), with nothing said; two tests of the symbolic readers were written so and agreed on the misreading | mununu#1507 |
+| … a register of an annotation in an instantiated module (`sv verify-auto`) | takes the instance prefix, as an atom's register does. Was left bare | mununu#966 |
+| a bare name that is no predicate, on a predicate cube | refused. The explicit engine read it as false, the symbolic one refused it in some places and answered ⊥ in others | mununu#1507 |
+| a comparison (`n == 2`) in a formula given to the parity-game controller | the evaluator's reading. Was false at every state, so its negation was realizable | mununu#1507 |
+| a guarded modality in a shape a reader recognises (`AG` / `EF` of the report's consistency check, the shortest-path counterexample of a safety property) | not that shape: the guard drops steps. Both ignored the state side of the guard | mununu#1507 |
 | the two shipped `c-codesign` projects (`uart_codesign_*`) | give their recorded verdicts with clang 15 or newer; `firmware_reaches_sending` is `holds` (their transcripts of 2026-05 said VIOLATED, from before the bare diamond became existential: mununu#1408) | mununu#1405 |
 
 **Enumerating tests (a name that is not a register, mununu#1400):** `x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number` (`adapter/btor2/bit_blast.rs`: every kind of name a BTOR2 file has), `x1400_a_bare_atom_over_a_zero_one_variable_reads_as_equal_to_one` (`context_dsl/realize.rs`: every kind of variable), through the project path `x1400_a_one_bit_output_a_property_reads_has_a_value_in_every_state`, `x1400_a_wider_signal_named_bare_is_refused_with_the_comparison_to_write` and `x1400_a_cluster_carries_the_one_bit_output_its_property_reads` (`verify/orchestrator.rs`), and every shipped project: `x1400_every_shipped_verify_project_gives_its_recorded_verdicts` with its image half `e2e_every_shipped_sv_verify_project_gives_its_recorded_verdicts` (`tests/adapters/shipped_verify_projects.rs`, against `examples/verify/expected-verdicts.txt`).
+
+**Enumerating test (a modality guard's names, every reader × every place a model keeps a predicate):** `x1507_every_reader_binds_a_guard_name_as_the_atom_of_that_name` (`mu_calculus/evaluator.rs`), with `x1507_a_guard_name_with_no_reading_is_refused` and `x1507_a_guard_name_the_abstraction_leaves_open_is_refused` beside it; the cube engines through the command line, `x1507_both_cube_engines_read_the_predicates_a_modality_guard_names` (`mununu-cli/tests/cli_session.rs`), `x1507_a_guard_of_several_parts_without_parentheses_is_refused` (`mu_calculus/parser.rs`) and `x966_the_prefix_goes_to_the_names_the_parser_reads_as_registers` (`adapter/slang/verify_auto.rs`) for the text; and cell by cell, `rf5_5c_*` (`adapter/btor2/symbolic_bitblast.rs`, whose helper used to copy the predicates into the variable set and so hid the defect). The 3-valued game of `parity_game_3v_build.rs` reads no guard at all; no verb decides through it.
 
 **Enumerating test (the cone seeds):** `x1403_every_atom_shape_seeds_the_names_it_reads` (`adapter/partition/coi.rs`), and through the project path `x1403_a_cluster_of_a_property_over_a_register_holds_that_register` (`verify/orchestrator.rs`, yosys's text for `r46_synth_two_cones`).
 
@@ -1534,6 +1573,7 @@ The sources, by `vacuity.kind`: `antecedent-unreachable` → `unknown`, `vacuous
 | a declared reset under which no register is loaded (`--reset go=high` on an enable; a reset declared at the wrong level, which the note tells apart and corrects) | the verdict is unchanged; the report carries `declared-reset-loads-nothing` (a scope caveat) on `sv verify-auto` and the recoverability verbs, with what to write instead. Was pinned with nothing said. The strict reading of a `holds` beside it is `unknown`, the note being the reason (the ruling of 2026-12-31) | mununu#1486, `x1486_a_declared_reset_under_which_no_register_is_loaded_is_said`, `x1431_a_holds_beside_a_reset_tied_and_not_declared_is_a_strict_unknown` |
 | the same on a design with no registers at all (a combinational block; the `$past` copies and latches mununu adds are not registers of the design) | the note is said, with the kind `declared-reset-no-registers`; a `holds` stays a strict `holds`. Was a strict `unknown` | the ruling of 2026-12-31, `x1486_a_design_with_no_registers_has_nothing_to_reset`, `x1486_the_note_of_a_design_with_no_registers_withholds_nothing` |
 | a tie (a `--pin`, an applied assumption) that stops a register the property depends on, and that register moves without the tie: a boot counter whose enable is tied, a sticky ready flag whose set input is tied, a glitch filter, a mode register that settles at the value that holds the design in reset, a divider made of an LFSR, a register whose only loadable value is its reset value under a free enable. Judged by the effect on the register, whatever the logic in between | `holds`, strict `unknown`, with a `stopped-by-ties` note that names the register, its value and the tie; `--accept-stopped` keeps the strict `holds`. Was a strict `holds` with nothing said | mununu#1510 (the ruling of 2026-12-31), `x1510_a_register_the_ties_stop_is_found_by_its_effect`, `x1510_a_holds_with_a_register_the_ties_stop_is_a_strict_unknown_until_accepted` |
+| the same tie on a design clocked on both edges of one clock, the input read at one edge only, beside another input read at both (a reset) | the same. Was a strict `holds`: the tie was taken for the constant that stands for the clock's level | mununu#1510 with mununu#1256, `x1510_a_tie_is_read_at_either_edge_of_the_clock` |
 | a register that an assumption over time (`a \|=> b`) keeps still, with no input held at one value: an error flag | `holds` in both readings, with a `stopped-by-assumption` note. A tie is an input held at one value (the ruling of 2026-12-31) | mununu#1510, `x1510_a_register_an_assumption_over_time_stops_is_noted_and_not_withheld` |
 | a register that samples a tie (`cfg_q <= cfg`), one that stops with and without the tie, one the property does not depend on once the ties are put in | not counted, no note | the same |
 | a register that stops for a reason the three-valued simulation cannot fold | nothing said | open |
@@ -1724,3 +1764,125 @@ A `ctrl` guard has four operators and one definition of them, [`ctrl_step`](../c
 **Enumerating test:** `x1509_a_name_the_formula_parser_reads_as_a_word_is_refused_where_it_is_declared` (word × letter case × kind of declaration).
 
 **Why no gate saw it:** no example uses such a name, and the parser's test of its words had no state beside them.
+### `trace-named-node`
+
+**What varies:** the kind of node a name the property reads stands for in the model, and the reader that shows a counterexample.
+
+| Case | Behaviour |
+|---|---|
+| a state cell, by its own name or through a rename or the mux of a pinned reset | shown under `state` (mununu#710) |
+| a free input, or an input sampled into the state | shown under `inputs` (under `state` on an exact-engine lasso) |
+| a cell the verifier added (`$past` shadow, slice, monitor latch) | shown under `monitor` |
+| a function of cells and inputs: combinational logic, a register behind the mux of a free input (an undeclared asynchronous reset), an output written negated | shown under `signals` where the step's values fix it, else named in `signal_gaps` (mununu#1369) |
+| the same, when it reads a register the design gives no name | the path lists the register under the model's name (`state_<nid>`), so the signal has a value at every step (mununu#1459). What varies there is the producer of the path: native BMC, the witness replay of a bit-level member, Boolector (all three through `parser::path_cell_name`), the exact engine's lasso and trap path (already listed). Boolector also gave no inputs for the failing cycle; it gives them now |
+| readers of a path that meet a cell under the model's name | the path shortener finds it by that name; the Verilator bench leaves it out of the comparison, the port list and the wave file and says why (it has no design signal to read); its start value reaches the simulator through the signal that reads it (mununu#1475) |
+| a name the model does not have | not shown; an atom over it is refused before any engine runs (`atom-binds-to-nothing`) |
+| reader: the witness of the recoverability verbs (`sv` and `btor2`) | lists the signals the target reads (`lasso_trace`, mununu#1460) |
+| reader: `verify-liveness` | returns a verdict and no path: nothing to list them on |
+| reader: `btor2 verify` | the property is a `bad` node with no names: nothing to show |
+| reader: the Verilator bench | compares each step's signals after driving the step's inputs and before the edge; drives the failing cycle's inputs before the last edge (they were never driven, so an assertion that reads an input there did not fire); not compared with one step per clock period, and the bench says so (mununu#1460) |
+| reader: `replay.gtkw` | lists them in a group of their own (mununu#1460) |
+| an output or a `uext … 0` written negated | a node of its own, shown under `signals` (class `inverted-name-read-as-its-register`, mununu#1458) |
+
+**Enumerating tests:** `x1369_a_signal_has_a_value_only_where_the_path_fixes_it`, `x1369_a_path_the_model_does_not_step_along_shows_no_signal` (`adapter/btor2/trace_signals.rs`); `x1369_a_trace_writes_its_signals_and_their_gaps` (`trace.rs`); `e2e_x1369_a_counterexample_shows_the_signals_the_property_reads` (the three engines, a finite path and a lasso); `x1459_every_path_producer_lists_a_register_with_no_name` (the producers), `x1459_a_path_over_a_register_with_no_name_is_still_shortened`, `x1459_a_register_under_the_models_own_name_is_not_compared_and_the_bench_says_so` (the readers); `x1460_the_bench_reads_a_steps_signals_after_its_inputs_and_before_the_edge`, `x1460_a_recoverability_witness_lists_the_signals_the_target_reads`, `e2e_x1460_the_bench_reads_the_signals_and_the_failing_cycles_inputs` (under Verilator).
+
+**Fixes:** mununu#1369, mununu#1459, mununu#1460, mununu#1475.
+
+### `inverted-name-read-as-its-register`
+
+**What varies:** the line that puts a name on the inverse of a node (BTOR2 writes the inverse of node N as the operand `-N`), and the reader that binds the name.
+
+| Case | Behaviour |
+|---|---|
+| a `not` node, named or behind an output (what yosys writes for `assign q_n = ~q`) | a node of its own; every evaluator binds the name to its value (mununu#711) |
+| `output -N name` | the parser gives the name a `not` node under the output's id (`name_inverted_outputs_as_nodes`), so it is the row above for every reader. It was read as a rename of the register behind N: `AG EF (q_n == 0)` held where `q_n` is 1 for ever (mununu#1458) |
+| `uext <s> -N 0 name`, `sext <s> -N 0 name` | the alias walk stops at a negated operand, so the name is the operator's own value (mununu#1458) |
+| the arm a constant condition selects, written negated (`ite <s> <const> -N …`) | not followed (the sign check that was on this edge only is now the walk's first step) |
+| the arm of a reset-shaped mux on a free input, written negated (the register-naming walk) | not followed: the name picks no register (mununu#1458) |
+| a 1-bit named inverted output a property reads, in the CTXDSL lift (`property_read_bit_nids`, mununu#1400) | given its own value in every state, like any 1-bit net; it was left without a value and a property over it refused (mununu#1458) |
+| `output -N` with no name | binds nothing; left as written |
+| `bad -N`, `constraint -N`, `fair -N`, `justice … -N` | read with the sign (measured 2026-12-31 on `btor2 verify --owned-only` and `btor2 verify-liveness --justice`: each inverted line gives the opposite answer of its plain form) |
+| a named inverted output as the request or grant of `btor2 verify-liveness`, or the target of the vacuity probe | refused, as before (these monitors bind a register, an input or an output's plain driver; an internal net is not bound) — a mununu limitation |
+
+**Readers:** every reader of a name passes through `parse`, so none sees a named inverted output; the alias walk (`follow_state_alias`) is read by `collect_symbols`, `resolve_state_alias`, `resolve_register_behind` and `resolve_to_canonical_name`.
+
+**Enumerating tests:** `x1458_a_negated_edge_is_never_a_rename` (`adapter/btor2/parser.rs`, every edge plain and negated, through the four readers of the walk); `x1458_a_negated_output_is_decided_on_its_own_value` (`adapter/recoverability.rs`, the three spellings of an inverse on the exact engine); `x1400_only_a_one_bit_output_or_net_a_property_reads_is_surfaced_as_a_number` (the lift: the inverted output is the opposite of the plain one in every state).
+
+**Fixes:** mununu#1458.
+
+### `value-past-the-width`
+
+**What varies:** where a number the user wrote meets a signal too narrow to hold it. The model reads such a constant truncated; the report repeats the number as written.
+
+| Case | Behaviour |
+|---|---|
+| a comparison in a property (`k < 8` on a 3-bit `k`), every monitor and the exact engine | decided at its fixed answer, never truncated (mununu#1012) |
+| `btor2` / `sv verify-recoverability --pin` and `sv verify-liveness --pin` (API `pins`) | refused, naming the value, the bits it needs and the largest value the input holds. The design was decided at the truncated value and the report named the one asked for: `en_i=2` on a 1-bit `en_i` ran at 0 (mununu#966) |
+| `--partition` (API `partitions`) | the same refusal; two values of an axis that truncate to one were two cells of one model (mununu#966) |
+| `sv verify-auto --pin` | the same refusal; the model held the truncated value while the property's formula was given the whole one (mununu#966) |
+| a pin on a name that is no input | not this class: refused as an unknown name, with the inputs listed |
+| `--reset name=high\|low` | takes a level, not a number |
+| an integer literal of a Promela source past 64 bits | refused, naming the literal; it was read as 0 (mununu#966) |
+| a SystemVerilog `typedef enum` a sidecar's `type_name` names: a range past 32-bit numbers (read as `[0:0]`), a value that is a parameter (read as the next index) | the signal keeps what the sidecar gives and the summary says why (mununu#966) |
+| the same typedef with no width, or wider than 16 bits | the same; it listed every encoding, 2^32 of them for an `int` (mununu#966) |
+
+**Enumerating tests:** `x966_a_value_is_judged_against_the_width_of_its_input` (`adapter/btor2/pin.rs`: the exact fit, one past it, an input wider than 64 bits, an unknown name) and `x966_a_value_the_input_cannot_hold_is_refused` (`adapter/recoverability.rs`: both flags); `x966_an_integer_that_does_not_fit_is_refused_not_read_as_zero` (the Promela lexer).
+
+**Fixes:** mununu#1012, mununu#966.
+
+### `dependency-the-cone-leaves-out`
+
+**What varies:** the operator between a leaf bit and the property, and how its second operand is written. The bit-level cone of influence (`bit_cone`, `adapter/btor2/dep_graph.rs`) says which leaf bits a verdict can depend on, and every other bit is pinned to 0. A dependency it leaves out is a wrong verdict in either direction; one it adds costs bits.
+
+| Case | Behaviour |
+|---|---|
+| bitwise operators, `slice`, `concat`, extensions, `ite` | the bits named, exactly (mununu#602) |
+| `add`, `sub`, `inc`, `dec`, `neg` | every bit at or below the result's (mununu#602) |
+| comparisons, reductions, `mul`, divisions, overflow predicates, a shift by a signal | every bit of both operands (mununu#602) |
+| `sra` by a constant equal to the width or more | the sign bit. It was bit `i + k mod w`, so a property over the sign was reported holds (mununu#1499) |
+| `sll` / `srl` by a constant equal to the width or more | no bit; the result is 0. It named bits it does not depend on, which was larger than needed (mununu#1499) |
+| any shift or rotate whose constant amount is read through a negated operand (`-N`) | the complement of the constant; the sign was not read (mununu#1499) |
+| any shift or rotate by a negative `constd` | the literal at its sort's width; it was read at 128 bits (mununu#1499) |
+| `rol` / `ror` by a literal wider than 128 bits | the whole value modulo the width; it was read as 0. The simulator cut the amount to 32 bits before the modulo, and reads it whole too (mununu#1499) |
+| a cone that reaches an array | no bit-level cone: the signal-level cone and its memory havoc |
+
+**Enumerating test:** `x1499_a_bit_outside_the_cone_never_changes_the_result_for_every_operator` (`adapter/btor2/dep_graph.rs`): every operator (a match with no wildcard), at widths 3 and 4, with two inputs and with every constant second operand in binary, hexadecimal and negative decimal, each operand plain and negated, against the evaluator. `x1499_a_shift_amount_is_read_whole_at_every_width_of_the_amount` (`adapter/btor2/bv.rs`) has the amounts wider than 32 and 128 bits, and `x1499_a_shift_by_a_constant_past_the_width_gives_the_verdict_of_the_whole_register` compares the verdicts with the signal-level cone's.
+
+**Fixes:** mununu#602, mununu#1499.
+
+### `async-control-at-the-holding-edge`
+
+**What varies:** the asynchronous control of a flop (none, a reset, a reset with an enable, a load, a set and clear) and the edge the flop is on, in a model that steps on more edges than the flop's own. `async2sync` splits an asynchronous flop into a stored bit and the value it shows, `Q = reset ? value : stored`. A rule that makes the flop hold must hold what it shows; holding the stored bit drops a reset that came at the holding edge.
+
+| Case | Behaviour |
+|---|---|
+| a flop with no asynchronous control, either edge (synchronous resets and enables included) | holds its value; always was correct (mununu#1256) |
+| an asynchronous reset, with or without an enable, on either edge | the reset acts at both edges. It was lost at the edge where the flop holds: a strict `holds` on a property the design violates, and a violation of one it meets (mununu#1530) |
+| an asynchronous load of a value that is not a constant, on either edge | the same (mununu#1530) |
+| an asynchronous set and clear on one flop (`$dffsr`) | the same rule; yosys-slang refuses such a source ("multiple asynchronous loads unsupported"), so no lift reaches it. The rule was run on one such cell by hand |
+| a latch, a memory with a write port or a clocked read port | refused by type (mununu#1256) |
+| a single-clock lift | the flop takes `D` on every step and never holds: not this class |
+| `--merge-clock-domains` | the lockstep model, every flop on every step: not this class |
+
+**Enumerating tests:** `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds` (image: three controls × both edges, one property the design meets and one it violates each); `x1256_the_second_run_enables_every_flop_before_async2sync` (one rule for every flop type `dffunmap` leaves, each holding the visible value).
+
+**Fixes:** mununu#1530.
+
+### `output-that-cannot-be-written`
+
+**What varies:** who writes, and why the write fails. `println!` panics on a failed write, so a run could end with a panic message and exit 101 because of what its reader did.
+
+| Case | Behaviour |
+|---|---|
+| a report or a verdict on stdout, the pipe closed (`\| head`) | no message, exit 141; a verdict that holds does not exit 0 (mununu#1527) |
+| the JSON document that stands for an error | the same (mununu#1527) |
+| a whole text printed at once (`--print-structure`, `--print-ctxdsl`) | the same. These two wrote through a writer of their own and returned an ordinary error, exit 1 (mununu#1527) |
+| a message on stderr, the pipe closed | the same (mununu#1527) |
+| either output, any other failure (a full disk) | one line on stderr with the system's words, exit 1 (mununu#1527) |
+| a request of `mununu server` whose log line cannot be written | the request ends; the server goes on |
+| the stdin of a solver that ended early | an error of that solver's run, never of mununu's: `SIGPIPE` stays ignored |
+| a file named by `--output` | an error that names the file, exit 1 |
+
+**Enumerating test:** `x1527_a_closed_output_ends_the_run_quietly_and_never_as_a_pass` (`mununu-cli/tests/cli_session.rs`) runs the first four cases; `x1527_a_panic_is_read_as_a_failed_write_only_when_it_is_one` (`closed_output.rs`) has the classification, with the full disk; `policy::x1527_every_shipped_main_runs_under_the_closed_output_wrapper` holds `mununu-extract` and any later command to the same wrapper. The server, solver and `--output` rows have no test of their own.
+
+**Fixes:** mununu#1527.

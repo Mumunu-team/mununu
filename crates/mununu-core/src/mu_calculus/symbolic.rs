@@ -312,8 +312,8 @@ pub struct SymbolicKmts {
     /// R-F5.2b — per transition-label the `(x, x')` relation of edges carrying it
     /// (only the labels named in the formula's guards), for label-guarded modalities.
     label_edges: std::collections::HashMap<String, BDDFunction>,
-    /// R-F5.2b — per state-variable the present-var set of states carrying it (only
-    /// the variables named in the formula's guards), for `req_*` / `forb_*` guards.
+    /// R-F5.2b — per state predicate named in the formula's guards, the present-var set of
+    /// states where it is true, for `req_*` / `forb_*` guards.
     state_var: std::collections::HashMap<String, BDDFunction>,
     state_count: usize,
 }
@@ -337,24 +337,19 @@ impl SymbolicKmts {
         }
         let ctx = SymbolicContext::new(num_vars);
         let sids: Vec<_> = clts.states().collect();
+        let guard_names = crate::mu_calculus::evaluator::resolve_guard_names(
+            formula,
+            clts,
+            &crate::mu_calculus::Environment::new(state_count),
+        )
+        .map_err(|e| e.to_string())?;
 
-        // R-F5.2b — the label / state-variable names the formula's guards reference.
+        // R-F5.2b — the label names the formula's guards reference.
         let mut needed_labels = std::collections::BTreeSet::new();
-        let mut needed_vars = std::collections::BTreeSet::new();
         for node in formula.nodes() {
             if let Node::Modal { guard, .. } = node {
                 for l in &guard.labels {
                     needed_labels.insert(l.clone());
-                }
-                for v in guard
-                    .current
-                    .required
-                    .iter()
-                    .chain(&guard.current.forbidden)
-                    .chain(&guard.next.required)
-                    .chain(&guard.next.forbidden)
-                {
-                    needed_vars.insert(v.clone());
                 }
             }
         }
@@ -399,17 +394,18 @@ impl SymbolicKmts {
             }
         }
 
-        // R-F5.2b — the present-var state set for each needed state-variable.
+        // R-F5.2b — the present-var state set for each state predicate a guard names, read as
+        // the explicit evaluator reads it (mununu#1507).
         let mut state_var: std::collections::HashMap<String, BDDFunction> =
             std::collections::HashMap::new();
-        for v in &needed_vars {
+        for v in formula.guard_state_names() {
             let mut set = ctx.ff.clone();
             for &sid in &sids {
-                if clts.state_variable_bitset(sid).contains(v.as_str()) {
+                if guard_names.holds(v, sid.index()) {
                     set = set.or(&ctx.present_minterm(sid.index())).unwrap();
                 }
             }
-            state_var.insert(v.clone(), set);
+            state_var.insert(v.to_string(), set);
         }
 
         // AP labels for every predicate the formula names.
@@ -452,10 +448,10 @@ impl SymbolicKmts {
     }
 
     /// R-F5.2b — the may/must relations RESTRICTED to a guard's matching transitions:
-    /// `R ∧ (⋀ label_edges[l]) ∧ cur_ok(x) ∧ next_ok(x')`, where `cur_ok` /
-    /// `next_ok` are the `req_*`/`forb_*` state-variable filters over present / next
-    /// vars. A required label / variable absent from the model contributes `⊥` (no
-    /// edge matches → the modal is vacuous there), exactly as the explicit filter.
+    /// `R ∧ (⋁ label_edges[l]) ∧ cur_ok(x) ∧ next_ok(x')`, where `cur_ok` /
+    /// `next_ok` are the `req_*`/`forb_*` state-predicate filters over present / next
+    /// vars. A label set is any-of, as in the explicit filter (mununu#590); a label no edge
+    /// carries contributes no edge.
     fn guarded_relations(&self, guard: &crate::mu_calculus::Guard) -> (BDDFunction, BDDFunction) {
         let var_set = |name: &str| -> BDDFunction {
             self.state_var
@@ -463,14 +459,15 @@ impl SymbolicKmts {
                 .cloned()
                 .unwrap_or_else(|| self.ctx.ff.clone())
         };
-        let mut c = self.ctx.tt.clone();
+        let mut c = if guard.labels.is_empty() {
+            self.ctx.tt.clone()
+        } else {
+            self.ctx.ff.clone()
+        };
         for l in &guard.labels {
-            let le = self
-                .label_edges
-                .get(l)
-                .cloned()
-                .unwrap_or_else(|| self.ctx.ff.clone());
-            c = c.and(&le).unwrap();
+            if let Some(edges) = self.label_edges.get(l) {
+                c = c.or(edges).unwrap();
+            }
         }
         for v in &guard.current.required {
             c = c.and(&var_set(v)).unwrap();
@@ -1060,12 +1057,14 @@ mod tests {
             "[ labels = {a} ] p",
             "< labels = {a} > p",
             "[ labels = {b} ] p",
+            "[ labels = {a, b} ] p",
+            "< labels = {a, b} > q",
             "< labels = {b} > q",
             "[ req_next = {hot} ] p",
             "< req_next = {hot} > q",
             "[ req_cur = {cold} ] p",
             "[ forb_next = {hot} ] p",
-            "[ labels = {a}, req_next = {hot} ] p",
+            "[ (labels = {a}, req_next = {hot}) ] p",
             "nu X. p and [ labels = {a} ] X",
             "mu X. q or < labels = {a} > X",
             // unguarded still works alongside guarded

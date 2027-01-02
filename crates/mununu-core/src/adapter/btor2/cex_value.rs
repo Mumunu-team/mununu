@@ -104,6 +104,17 @@ impl CexValue {
             .then_some(self.limbs[0])
     }
 
+    /// The value as an unsigned integer, at any width.
+    pub fn to_biguint(&self) -> num_bigint::BigUint {
+        let bytes: Vec<u8> = self.limbs.iter().flat_map(|l| l.to_le_bytes()).collect();
+        num_bigint::BigUint::from_bytes_le(&bytes)
+    }
+
+    /// `value` at `bits` wide (the bits above the width are dropped).
+    pub fn from_biguint(value: &num_bigint::BigUint, bits: u32) -> Self {
+        Self::masked(value.to_u64_digits(), bits)
+    }
+
     /// `0x` + the value in hex, zero-padded to the width (`ceil(bits / 4)` digits).
     pub fn to_hex(&self) -> String {
         let digits = (self.bits as usize).div_ceil(4).max(1);

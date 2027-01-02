@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: extracted from hw/ip/edn/rtl/edn_main_sm.sv (lowRISC/opentitan 558921ccc8ae); the changes are listed under PROVENANCE.
+//
 // edn_boot_sm.sv — the OpenTitan EDN main state machine, extracted for isolated FSM verification.
 //
 // PROVENANCE. Verbatim transition logic from OpenTitan `edn_main_sm.sv`

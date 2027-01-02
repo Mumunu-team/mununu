@@ -28,7 +28,11 @@
 //! (the falling-edge inputs are free, as every input is). Holds for cells written on either
 //! edge directly or through an inverted copy of the clock (the enable is on the cell's own
 //! clock net), and for a clock that starts low and rises first, which is how mununu's replay
-//! bench and reset simulation drive it. It is NOT claimed for a property sampled on the
+//! bench and reset simulation drive it. A flop's asynchronous reset or load acts at both
+//! instants, the one where the flop holds included (the enable reads the visible value:
+//! mununu#1530, `e2e_x1530_an_asynchronous_control_acts_at_the_edge_where_the_register_holds`);
+//! a pulse that starts and ends between two edges is not in the model, as in a single-edge
+//! lift. It is NOT claimed for a property sampled on the
 //! falling edge (the caller withholds that verdict: [`crate::adapter::slang::translate`]
 //! records the edge), nor for a model that already carries `bad` / `constraint` / `fair` /
 //! `justice` lines (refused here: each would have to hold at the instant between the edges
@@ -45,6 +49,17 @@ use crate::adapter::btor2::ast::{Btor2File, ConstValue, Line, Nid, Node, Op, Ope
 
 /// The suffix of the second copy of an input: its value when the clock falls.
 pub const FALL_SUFFIX: &str = "$fall";
+
+/// How the line that says what a step of the composed model is begins, up to the clock's name.
+const PERIOD_OF: &str = "; mununu#1256: one step is one period of `";
+
+/// The clock of a model [`compose_clock_cycle`] composed, whose constant is the level of the
+/// clock before its rising edge and no value the user gave; `None` for any other model.
+pub fn clock_of(btor2: &str) -> Option<&str> {
+    btor2
+        .lines()
+        .find_map(|l| l.strip_prefix(PERIOD_OF)?.split('`').next())
+}
 
 /// The composed model and what the composition added.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +184,7 @@ pub fn compose_clock_cycle(per_edge: &str, clock: &str) -> Result<ClockCycleMode
         out.push('\n');
     }
     out.push_str(&format!(
-        "; mununu#1256: one step is one period of `{clock}` (its rising edge, then its falling \
+        "{PERIOD_OF}{clock}` (its rising edge, then its falling \
          edge); `{clock}` is its level before the rising edge; `<input>{FALL_SUFFIX}` is the \
          input when the clock falls\n"
     ));

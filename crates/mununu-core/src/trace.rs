@@ -48,6 +48,17 @@ pub fn is_monitor_cell(name: &str) -> bool {
         || name.ends_with("$next")
 }
 
+/// A monitor cell's name is its net plus a suffix (`start_a__past`, `x__bits7_0`): the net.
+fn net_of_monitor_name(name: &str) -> String {
+    let mut end = name.len();
+    for marker in ["__past", "__bits", "__popcount"] {
+        if let Some(i) = name.find(marker) {
+            end = end.min(i);
+        }
+    }
+    name[..end].to_string()
+}
+
 /// How the lift names what a counterexample shows: the top-level alias of a register yosys named
 /// through a bound checker's port (`u_x_sva.state_q` for the design's `state_q`), and the clock
 /// nets, which the model steps implicitly and which a trace therefore never lists as inputs.
@@ -86,7 +97,30 @@ pub struct TraceNames {
     /// Inputs the run pinned to a constant (`--pin`, the gated reset, `--config-value`): the
     /// value the slice evaluates them at, since a trace does not list them.
     pub pinned: std::collections::BTreeMap<String, u128>,
+    /// mununu#1369 — the model the run's paths are over (after preparation: pins, `$past`
+    /// shadows, a fault posture), to evaluate on each step the signals a property reads;
+    /// `None` when the run kept none (a signal is then not shown, and no gap is claimed).
+    pub model: Option<TraceModel>,
+    /// mununu#1487 — the clocks that tick on their own, when the model has one free tick per
+    /// clock: [`Self::tidy`] turns their level at a step into [`TraceStep::ticks`].
+    pub ticks: Vec<crate::adapter::btor2::tick_model::TickClock>,
+    /// mununu#1487 — per row, the names its property reads as its author wrote it. On such a
+    /// model the row's formula is one net of the verifier's, which names nothing of the design.
+    /// Empty on every other model: the formula says it.
+    pub reads: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// The model of [`TraceNames::model`]. Two are equal when they are the same model, not when
+/// two models read the same.
+#[derive(Debug, Clone)]
+pub struct TraceModel(pub std::sync::Arc<crate::adapter::btor2::ast::Btor2File>);
+
+impl PartialEq for TraceModel {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for TraceModel {}
 
 /// A place in the RTL: the file's basename and a line (yosys's `src` keeps the path and the
 /// column; the report keeps what a reader opens).
@@ -265,8 +299,21 @@ impl TraceNames {
             step.state = design;
             step.monitor = monitor;
             step.inputs = self.inputs(&step.inputs);
+            self.name_the_ticks(step);
             if !faults.is_empty() {
                 step.faults = faults;
+            }
+            // mununu#1460 — a signal attached under the model's name (the recoverability verbs)
+            // is shown under the design's, like a register.
+            for signal in &mut step.signals {
+                if let Some(alias) = self.aliases.get(&signal.register) {
+                    signal.register = alias.clone();
+                }
+            }
+        }
+        for gap in &mut trace.signal_gaps {
+            if let Some(alias) = self.aliases.get(&gap.signal) {
+                gap.signal = alias.clone();
             }
         }
         // 2026-10-29 — the legend: where each cell the trace shows lives in the RTL, in the order
@@ -286,6 +333,75 @@ impl TraceNames {
                 .collect();
         }
         trace
+    }
+
+    /// mununu#1487 — the clocks that tick at `step`, by name, in place of their inputs' levels.
+    /// A step that gives no clock a level (the last one, whose inputs an engine may leave out)
+    /// says nothing about them.
+    fn name_the_ticks(&self, step: &mut TraceStep) {
+        if self.ticks.is_empty() {
+            return;
+        }
+        let level = |net: &str| {
+            let here = |cells: &[CexCellView]| {
+                cells
+                    .iter()
+                    .find(|c| c.register == net)
+                    .and_then(|c| c.value)
+            };
+            here(&step.state).or_else(|| here(&step.inputs))
+        };
+        let levels: Vec<Option<u64>> = self.ticks.iter().map(|t| level(&t.input)).collect();
+        if levels.iter().any(Option::is_some) {
+            let ticking = self.ticks.iter().zip(&levels).filter(|(t, l)| t.ticks(**l));
+            step.ticks = Some(ticking.map(|(t, _)| t.input.clone()).collect());
+        }
+        let a_clock = |c: &CexCellView| self.ticks.iter().any(|t| t.input == c.register);
+        step.state.retain(|c| !a_clock(c));
+        step.inputs.retain(|c| !a_clock(c));
+    }
+
+    /// mununu#1369 — put on each step the signals `read` names (the property's atoms) that are
+    /// a function of the registers and inputs, evaluated on the run's model along the path
+    /// `states` / `inputs` — the path as the engine gave it, under the model's own names, which
+    /// is what `trace` was built from before [`Self::tidy`]. A signal is listed under its
+    /// top-level alias, like a register.
+    pub fn attach_signals(
+        &self,
+        trace: &mut Trace,
+        read: &[String],
+        states: &[crate::adapter::btor2::trace_signals::Frame],
+        inputs: &[crate::adapter::btor2::trace_signals::Frame],
+    ) {
+        let Some(model) = &self.model else {
+            return;
+        };
+        if trace.steps.len() != states.len() {
+            return;
+        }
+        let read: Vec<String> = read.iter().map(|s| net_of_monitor_name(s)).collect();
+        let found =
+            crate::adapter::btor2::trace_signals::signals_along(&model.0, &read, states, inputs);
+        let shown = |name: &str| self.aliases.get(name).cloned().unwrap_or(name.to_string());
+        for (step, signals) in trace.steps.iter_mut().zip(&found.steps) {
+            step.signals = cex_cells(signals)
+                .into_iter()
+                .map(|c| CexCellView {
+                    register: shown(&c.register),
+                    ..c
+                })
+                .collect();
+        }
+        trace.signal_gaps = found
+            .gaps
+            .into_iter()
+            .map(|g| SignalGap {
+                signal: shown(&g.signal),
+                from: g.from,
+                through: g.through,
+                reason: g.reason,
+            })
+            .collect();
     }
 
     /// Attach the trace-relative slice (2026-10-30) for the public nets `seeds` (the property's
@@ -326,7 +442,9 @@ impl TraceNames {
             .iter()
             .map(|s| {
                 let mut state = HashMap::new();
-                for c in s.state.iter().chain(s.monitor.iter()) {
+                // A signal of the step (mununu#1369) is a net of the netlist too: the register
+                // the RTL names, seen through its asynchronous reset.
+                for c in s.state.iter().chain(s.monitor.iter()).chain(&s.signals) {
                     if let Some(v) = value(c) {
                         state.insert(c.register.clone(), v);
                     }
@@ -338,28 +456,30 @@ impl TraceNames {
                         inputs.insert(c.register.clone(), v);
                     }
                 }
+                // mununu#1487 — a flop whose clock does not tick keeps its value, so the walk
+                // needs each clock's level.
+                for (clock, on) in self
+                    .ticks
+                    .iter()
+                    .filter_map(|t| Some((t, s.ticks.as_ref()?.contains(&t.input))))
+                {
+                    inputs.insert(clock.input.clone(), u128::from(on == clock.rising));
+                }
                 (state, inputs)
             })
             .collect();
-        // A monitor cell's name is its net plus a suffix (`start_a__past`, `x__bits7_0`); the
-        // slice is about the net.
-        let base = |s: &str| -> String {
-            let mut end = s.len();
-            for marker in ["__past", "__bits", "__popcount"] {
-                if let Some(i) = s.find(marker) {
-                    end = end.min(i);
-                }
-            }
-            s[..end].to_string()
-        };
         let seeds: Vec<String> = seeds
             .iter()
-            .map(|s| base(s))
+            .map(|s| net_of_monitor_name(s))
             .map(|s| self.aliases.get(&s).cloned().unwrap_or(s))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let rep = netlist.slice(&steps, &seeds);
+        let rep = if self.ticks.is_empty() {
+            netlist.slice(&steps, &seeds)
+        } else {
+            netlist.slice_ticked(&steps, &seeds)
+        };
         let text = |l: &SourceLoc| -> Option<String> {
             let line = self
                 .source_text
@@ -474,6 +594,12 @@ pub struct TraceStep {
     /// The input assignment of this cycle (RTL), so the trace can be replayed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<CexCellView>,
+    /// mununu#1487 — on a design with several independent clocks, the clocks that tick at this
+    /// step; the registers of every other clock keep their value. An empty list is a step at
+    /// which none ticks. Absent when the model has one clock, and at a step whose inputs the
+    /// engine did not record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks: Option<Vec<String>>,
     /// Faults injected in this cycle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faults: Vec<TraceFault>,
@@ -484,6 +610,25 @@ pub struct TraceStep {
     /// latches, `$past` shadows, fault-rewrite state. Kept for debugging, apart from `state`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub monitor: Vec<CexCellView>,
+    /// mununu#1369 — the named signals the row's property reads that are neither a register
+    /// nor an input but a function of them (a register seen through the asynchronous reset of
+    /// an input the run did not declare, an output of combinational logic), with the value the
+    /// model gives each at this step. A signal the property does not read is not listed; one
+    /// with no value at this step is absent here and named in the trace's `signal_gaps`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<CexCellView>,
+}
+
+/// mununu#1369 — a signal the property reads that has no value over a run of steps, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
+pub struct SignalGap {
+    pub signal: String,
+    /// The first step without a value.
+    pub from: usize,
+    /// The last one, inclusive.
+    pub through: usize,
+    pub reason: String,
 }
 
 /// Replay artefacts attached to a [`Trace`].
@@ -695,6 +840,8 @@ pub struct Trace {
     pub slice_status: Option<SliceStatus>,
     pub repair_candidates: Vec<RepairCandidate>,
     pub localization: Option<RepairStatus>,
+    /// mununu#1369 — the steps at which a signal of [`TraceStep::signals`] has no value.
+    pub signal_gaps: Vec<SignalGap>,
 }
 
 /// mununu#1258 — a path of more steps than this is written run-length encoded. A step of an RTL
@@ -761,6 +908,11 @@ pub struct TraceWire<'a> {
     /// queried). Absent when `--localize` was not requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub localization: Option<&'a RepairStatus>,
+    /// mununu#1369 — the steps at which a signal the property reads (a step's `signals`) has
+    /// no value, each with the reason. Empty when every such signal has a value at every step,
+    /// and when the property reads no signal besides registers and inputs.
+    #[serde(default, skip_serializing_if = "no_items")]
+    pub signal_gaps: &'a [SignalGap],
 }
 
 fn no_items<T>(items: &&[T]) -> bool {
@@ -772,7 +924,7 @@ fn no_items<T>(items: &&[T]) -> bool {
 #[cfg_attr(feature = "api", derive(schemars::JsonSchema))]
 pub struct CellRuns {
     pub register: String,
-    /// Where a step would list the cell: `"state"`, `"inputs"` or `"monitor"`.
+    /// Where a step would list the cell: `"state"`, `"inputs"`, `"monitor"` or `"signals"`.
     pub role: &'static str,
     /// The cell's width in bits.
     pub bits: u32,
@@ -897,6 +1049,7 @@ impl Trace {
                 ("state", &step.state),
                 ("inputs", &step.inputs),
                 ("monitor", &step.monitor),
+                ("signals", &step.signals),
             ] {
                 for cell in list {
                     let key = (role, cell.register.as_str());
@@ -963,6 +1116,7 @@ impl Trace {
             slice_status: self.slice_status.as_ref(),
             repair_candidates: &self.repair_candidates,
             localization: self.localization.as_ref(),
+            signal_gaps: &self.signal_gaps,
         }
     }
 }
@@ -1124,6 +1278,7 @@ impl Trace {
             .unwrap_or(0);
         let steps = (0..=last)
             .map(|cycle| TraceStep {
+                ticks: None,
                 cycle,
                 state: Vec::new(),
                 state_name: None,
@@ -1139,6 +1294,7 @@ impl Trace {
                     .collect(),
                 labels: Vec::new(),
                 monitor: Vec::new(),
+                signals: Vec::new(),
             })
             .collect();
         Trace {
@@ -1152,6 +1308,7 @@ impl Trace {
             slice_status: None,
             repair_candidates: Vec::new(),
             localization: None,
+            signal_gaps: Vec::new(),
         }
     }
 
@@ -1171,6 +1328,7 @@ impl Trace {
             .chain(cycle)
             .enumerate()
             .map(|(i, state)| TraceStep {
+                ticks: None,
                 cycle: i,
                 state,
                 state_name: None,
@@ -1178,6 +1336,7 @@ impl Trace {
                 faults: Vec::new(),
                 labels: Vec::new(),
                 monitor: Vec::new(),
+                signals: Vec::new(),
             })
             .collect();
         let kind = if !unreachable_target.is_empty() && steps.is_empty() {
@@ -1200,6 +1359,7 @@ impl Trace {
             slice_status: None,
             repair_candidates: Vec::new(),
             localization: None,
+            signal_gaps: Vec::new(),
         }
     }
 }
@@ -1212,6 +1372,7 @@ impl Trace {
             .iter()
             .enumerate()
             .map(|(i, name)| TraceStep {
+                ticks: None,
                 cycle: i,
                 state: Vec::new(),
                 state_name: Some(name.clone()),
@@ -1219,6 +1380,7 @@ impl Trace {
                 faults: Vec::new(),
                 labels: labels.get(i).into_iter().cloned().collect(),
                 monitor: Vec::new(),
+                signals: Vec::new(),
             })
             .collect();
         Trace {
@@ -1236,6 +1398,7 @@ impl Trace {
             slice_status: None,
             repair_candidates: Vec::new(),
             localization: None,
+            signal_gaps: Vec::new(),
         }
     }
 }
@@ -1268,6 +1431,93 @@ pub mod ser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1369 — a step's signals are written under `signals`, a gap under `signal_gaps`,
+    /// both absent when empty; a signal is named by its top-level alias, as a register is; and
+    /// a path written as runs carries the signals as cells of role `signals`.
+    #[test]
+    fn x1369_a_trace_writes_its_signals_and_their_gaps() {
+        use crate::adapter::btor2::cex_value::CexValue;
+        // `y = q + d`, the name `u.y` on the operator; `q` counts.
+        let model = "\
+1 sort bitvec 4
+2 input 1 d
+3 state 1 q
+4 zero 1
+5 init 1 3 4
+6 one 1
+7 add 1 3 6
+8 next 1 3 7
+9 add 1 3 2 u.y
+";
+        let file = crate::adapter::btor2::parser::parse(model).expect("parses");
+        let names = TraceNames {
+            aliases: [("u.y".to_string(), "y".to_string())].into_iter().collect(),
+            model: Some(TraceModel(std::sync::Arc::new(file))),
+            ..TraceNames::default()
+        };
+        let frames = |name: &str, values: &[u64]| -> Vec<Vec<(String, CexValue)>> {
+            values
+                .iter()
+                .map(|v| vec![(name.to_string(), CexValue::from_u64(*v, 4))])
+                .collect()
+        };
+        let build = |n: u64, inputs: Vec<Vec<(String, CexValue)>>| -> Trace {
+            let states = frames("q", &(0..n).map(|i| i % 16).collect::<Vec<_>>());
+            let mut trace = names.tidy(Trace::from_cells(
+                states.iter().map(|s| cex_cells(s)).collect(),
+                Vec::new(),
+                inputs.iter().map(|s| cex_cells(s)).collect(),
+                Vec::new(),
+                false,
+            ));
+            names.attach_signals(&mut trace, &["u.y".to_string()], &states, &inputs);
+            trace
+        };
+
+        // `d` is 5 at the first step and not given at the second.
+        let mut inputs = frames("d", &[5]);
+        inputs.push(Vec::new());
+        let trace = build(2, inputs);
+        let json = serde_json::to_value(&trace).expect("serializes");
+        assert_eq!(
+            json["steps"][0]["signals"],
+            serde_json::json!([{"register": "y", "value": 5, "hex": "0x5", "bits": 4}])
+        );
+        assert!(json["steps"][1].get("signals").is_none(), "{json}");
+        assert_eq!(json["signal_gaps"][0]["signal"], "y");
+        assert_eq!(json["signal_gaps"][0]["from"], 1);
+        assert_eq!(json["signal_gaps"][0]["through"], 1);
+
+        // Nothing read besides cells: neither field is written.
+        let mut plain = names.tidy(Trace::from_cells(
+            frames("q", &[0]).iter().map(|s| cex_cells(s)).collect(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        ));
+        names.attach_signals(&mut plain, &["q".to_string()], &frames("q", &[0]), &[]);
+        let json = serde_json::to_value(&plain).expect("serializes");
+        assert!(json["steps"][0].get("signals").is_none(), "{json}");
+        assert!(json.get("signal_gaps").is_none(), "{json}");
+
+        // A path of more than 1,000 steps: `y` is a cell of role `signals`, with its runs.
+        let n = RUN_ENCODED_ABOVE as u64 + 24;
+        let trace = build(n, frames("d", &vec![3; n as usize]));
+        let json = serde_json::to_value(&trace).expect("serializes");
+        assert_eq!(json["encoding"], "runs");
+        let y = json["runs"]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .find(|c| c["register"] == "y")
+            .expect("y among the runs");
+        assert_eq!(y["role"], "signals");
+        assert_eq!(y["runs"][0]["from"], 0);
+        assert_eq!(y["runs"][0]["value"], 3);
+        assert_eq!(y["runs"][0]["stride"], 1);
+    }
 
     fn cell(register: &str, value: u64) -> CexCellView {
         CexCellView {
@@ -1511,6 +1761,72 @@ mod source_tests {
         assert!(empty.sources.is_empty(), "no map, no legend");
     }
 
+    /// mununu#1487 — each step names the clocks that tick there and lists no clock among its
+    /// cells. A falling-edge clock ticks at level 0, a clock the engine left out of a step is 0
+    /// there, a step with no clock at all says nothing, and a one-clock trace has no `ticks`.
+    #[test]
+    fn x1487_a_step_names_the_clocks_that_tick() {
+        use crate::adapter::btor2::tick_model::TickClock;
+        let clock = |input: &str, rising| TickClock {
+            input: input.into(),
+            rising,
+        };
+        let cell = |register: &str, value: u64, bits: u32| CexCellView {
+            register: register.into(),
+            value: Some(value),
+            hex: format!("{value:#x}"),
+            bits,
+        };
+        let path = || {
+            Trace::from_cells(
+                vec![
+                    vec![cell("q", 0, 1)],
+                    vec![cell("q", 1, 1)],
+                    vec![cell("q", 1, 1)],
+                    vec![cell("q", 0, 1)],
+                ],
+                Vec::new(),
+                vec![
+                    vec![cell("up", 1, 1), cell("down", 1, 1), cell("d", 1, 1)],
+                    vec![cell("up", 0, 1), cell("down", 1, 1)],
+                    vec![cell("up", 1, 1)],
+                    vec![cell("d", 0, 1)],
+                ],
+                Vec::new(),
+                false,
+            )
+        };
+        let names = TraceNames {
+            ticks: vec![clock("up", true), clock("down", false)],
+            ..TraceNames::default()
+        };
+        let t = names.tidy(path());
+        let ticks: Vec<Option<Vec<&str>>> = t
+            .steps
+            .iter()
+            .map(|s| Some(s.ticks.as_ref()?.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            ticks,
+            [
+                Some(vec!["up"]),
+                Some(vec![]),
+                Some(vec!["up", "down"]),
+                None
+            ]
+        );
+        let inputs: Vec<&str> = t
+            .steps
+            .iter()
+            .flat_map(|s| s.inputs.iter().map(|c| c.register.as_str()))
+            .collect();
+        assert_eq!(inputs, ["d", "d"]);
+
+        let one = TraceNames::default().tidy(path());
+        assert!(one.steps.iter().all(|s| s.ticks.is_none()));
+        assert_eq!(one.steps[0].inputs.len(), 3);
+    }
+
     /// A register wider than the evaluator's carrier on the slice's path reaches `slice_status`
     /// as `widened`, named — never as `exact` over values it could not carry (mununu#848).
     #[test]
@@ -1537,6 +1853,7 @@ mod source_tests {
         let mut trace = Trace {
             kind: TraceKind::Attack,
             steps: vec![TraceStep {
+                ticks: None,
                 cycle: 0,
                 state: vec![CexCellView {
                     register: "r".into(),
@@ -1549,6 +1866,7 @@ mod source_tests {
                 faults: Vec::new(),
                 labels: Vec::new(),
                 monitor: Vec::new(),
+                signals: Vec::new(),
             }],
             loop_start: None,
             unreachable_target: Vec::new(),
@@ -1558,6 +1876,7 @@ mod source_tests {
             slice_status: None,
             repair_candidates: Vec::new(),
             localization: None,
+            signal_gaps: Vec::new(),
         };
         names.attach_slice(&mut trace, &["y".to_string()]);
         let status = trace.slice_status.expect("a status is always attached");
@@ -1589,6 +1908,7 @@ mod run_encoding_tests {
         let length = wire["length"].as_u64().expect("length") as usize;
         let mut steps: Vec<TraceStep> = (0..length)
             .map(|cycle| TraceStep {
+                ticks: None,
                 cycle,
                 state: Vec::new(),
                 state_name: None,
@@ -1596,6 +1916,7 @@ mod run_encoding_tests {
                 faults: Vec::new(),
                 labels: Vec::new(),
                 monitor: Vec::new(),
+                signals: Vec::new(),
             })
             .collect();
         for c in wire["runs"].as_array().expect("runs") {

@@ -77,6 +77,8 @@ fn main() {
             minimize: false,
             extract_strategy: false,
             mode: Some(ControllerMode::ProductGame),
+            may_disable_all: false,
+            surface: Default::default(),
         };
         let _ = ctx
             .synthesise_controller_with_options("M", &formula, &env, opts)

@@ -55,6 +55,7 @@ fn status(state: Vec<CexCellView>, inputs: Vec<CexCellView>, seed: &str) -> (Str
     let mut trace = Trace {
         kind: TraceKind::Attack,
         steps: vec![TraceStep {
+            ticks: None,
             cycle: 0,
             state,
             state_name: None,
@@ -62,6 +63,7 @@ fn status(state: Vec<CexCellView>, inputs: Vec<CexCellView>, seed: &str) -> (Str
             faults: Vec::new(),
             labels: Vec::new(),
             monitor: Vec::new(),
+            signals: Vec::new(),
         }],
         loop_start: None,
         unreachable_target: Vec::new(),
@@ -71,6 +73,7 @@ fn status(state: Vec<CexCellView>, inputs: Vec<CexCellView>, seed: &str) -> (Str
         slice_status: None,
         repair_candidates: Vec::new(),
         localization: None,
+        signal_gaps: Vec::new(),
     };
     names.attach_slice(&mut trace, &[seed.to_string()]);
     let s = trace.slice_status.expect("a status is always attached");

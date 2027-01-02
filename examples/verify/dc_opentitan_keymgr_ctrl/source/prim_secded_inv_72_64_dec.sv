@@ -1,3 +1,8 @@
+// Copyright lowRISC contributors (OpenTitan project).
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+// Modified: the port list of hw/ip/prim/rtl/prim_secded_inv_72_64_dec.sv (lowRISC/opentitan 558921ccc8ae) without its body.
+//
 // Stub of lowRISC OpenTitan `prim_secded_inv_72_64_dec` standing in for a module this corpus entry never carried
 // (port list from `hw/ip/prim/rtl/prim_secded_inv_72_64_dec.sv` at 558921cc, Apache-2.0 — see UPSTREAM_COMMIT.txt). sv-elab refuses an
 // instantiation with no definition (2026-11-04), where `read_verilog` lifted it with the cell

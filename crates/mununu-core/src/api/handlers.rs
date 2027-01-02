@@ -13,7 +13,8 @@ use crate::api::error::{ApiError, ApiResult};
 use crate::api::graph::generate_graphs;
 use crate::api::models::*;
 use crate::api::ops::{
-    compute_counterstrategy_result, known_automata, known_formulas, resolve_template_ref_for_cache,
+    compute_counterstrategy_result, known_automata, known_formulas, refused_formula,
+    resolve_template_ref_for_cache,
 };
 use crate::clts::{Clts, DefaultLabelIdx, DefaultStateIdx, LabelId};
 use crate::context::{ControllerSynthesisOptions, DiagnosticsOptions as ContextDiagnosticsOptions};
@@ -251,6 +252,7 @@ fn context_summarize_handler_impl(
         context_name: context_doc.name.name.clone(),
         automata,
         formulas_count: realized.formulas.len(),
+        refused_formulas: realized.refused_formulas.clone(),
         controllers_count: realized.controllers.len(),
         controllers,
     };
@@ -400,14 +402,13 @@ fn context_synthesize_handler_impl(
     );
 
     // Get formula
-    let realized_formula =
-        realized
-            .formulas
-            .get(&formula_name)
-            .ok_or_else(|| ApiError::BadRequest {
-                message: format!("Unknown formula '{}'", formula_name),
-                details: Some(known_formulas(realized, &formula_name)),
-            })?;
+    let realized_formula = realized
+        .formula(&formula_name)
+        .map_err(refused_formula)?
+        .ok_or_else(|| ApiError::BadRequest {
+            message: format!("Unknown formula '{}'", formula_name),
+            details: Some(known_formulas(realized, &formula_name)),
+        })?;
 
     // Verify automaton exists
     if realized.context.clts(&request.automaton).is_none() {
@@ -2583,12 +2584,16 @@ fn attach_testbenches(
     response: &mut SvVerifyAutoResponse,
 ) -> ApiResult<()> {
     use crate::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, held_resets, run_replay,
+        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
+        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
     };
     use crate::trace::ReplayResultView;
     let clock = match &request.tb_clock {
         Some(c) => c.clone(),
+        // The bench raises the clocks the trace names.
+        None if !report.diagnostics.independent_clocks.is_empty() => {
+            report.diagnostics.independent_clocks[0].clone()
+        }
         None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
             .iter()
             .find(|c| {
@@ -2648,6 +2653,7 @@ fn attach_testbenches(
         sources: &units,
         include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
+        ticks: &report.diagnostics.trace_names.ticks,
     };
     // mununu#1176 — whether a bench can be generated at all is a property of the request's
     // names, asked once; a row with a path to replay then carries the reason where it would
@@ -2680,10 +2686,16 @@ fn attach_testbenches(
             }
             continue;
         }
-        let Some(bench) = counterexample_testbench(&design, cex) else {
+        // mununu#1460 — the signals the row's property reads, as its trace lists them.
+        let (signals, signal_names) = row
+            .trace
+            .as_ref()
+            .map(|t| (step_signals(t), signal_names(t)))
+            .unwrap_or_default();
+        let Some(bench) = counterexample_testbench_with_signals(&design, cex, &signals) else {
             continue;
         };
-        let gtkw = gtkwave_save(&design, cex);
+        let gtkw = gtkwave_save_with_signals(&design, cex, &signal_names);
         // 2026-10-29 — `replay: true`: the bench and the sources go to a scratch directory, `make`
         // builds and runs it there, and the row carries the verdict; the directory itself is not
         // part of the response (the VCD is reported by size, the files by content).
@@ -3375,11 +3387,15 @@ fn context_graphs_handler_impl(
                 realized.formulas.get(&rc.formula),
                 realized.context.clts(&rc.source),
             ) else {
-                status.detail = Some(format!(
-                    "the controller names formula `{}` over automaton `{}`, and the realised \
-                     context does not have both",
-                    rc.formula, rc.source
-                ));
+                // A refused formula keeps its reason (mununu#1437).
+                status.detail = Some(match realized.formula(&rc.formula) {
+                    Err(refused) => refused.to_string(),
+                    Ok(_) => format!(
+                        "the controller names formula `{}` over automaton `{}`, and the realised \
+                         context does not have both",
+                        rc.formula, rc.source
+                    ),
+                });
                 controllers.push(status);
                 continue;
             };
@@ -4422,8 +4438,8 @@ fn codesign_verify_handler_impl(
     })?;
 
     let formula = realized
-        .formulas
-        .get(&request.formula)
+        .formula(&request.formula)
+        .map_err(refused_formula)?
         .ok_or_else(|| ApiError::BadRequest {
             message: format!("unknown formula '{}' in composed context", request.formula),
             details: Some(known_formulas(&realized, &request.formula)),
@@ -8347,6 +8363,68 @@ mod context_sanity_tests {
         );
     }
 
+    /// mununu#1437 — a file with one formula outside the `ltl` fragment (`refused`) and one
+    /// inside it, on every route that reads a formula of a context: the supported one is
+    /// answered, the refused one gives its reason, and a summary lists it.
+    #[test]
+    fn x1437_every_context_route_answers_beside_a_refused_formula() {
+        fn request<T: serde::de::DeserializeOwned>(extra: serde_json::Value) -> T {
+            let content = "context m { alphabet { label go; } automata { automaton A { controllable { label go; } states { state Init initial; state Done; } transitions { transition Init -> Done on label go; transition Done -> Init on label go; } } } mu_formulas { formula good { over A; body = ltl G F Done; } formula refused { over A; body = ltl F G Done; } } controllers { controller c { source A; satisfying refused; } } }";
+            let mut body = serde_json::json!({
+                "context": { "name": "m.ctxdsl", "content": content }
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                body[key] = value.clone();
+            }
+            serde_json::from_value(body).expect("request")
+        }
+        let refusal = |err: ApiError| match err {
+            ApiError::BadRequest { message, details } => {
+                assert!(
+                    message.starts_with("formula 'refused' cannot be evaluated: LTL"),
+                    "{message}"
+                );
+                details
+            }
+            other => panic!("a 400: {other:?}"),
+        };
+        use crate::api::ops::context_verify;
+
+        let eval = context_verify(request(serde_json::json!({ "formula": "good" })))
+            .expect("the supported formula is evaluated");
+        assert_eq!(eval.results.len(), 1);
+        let asked = context_verify(request(serde_json::json!({ "formula": "refused" })));
+        refusal(asked.expect_err("the refused formula is asked for"));
+        // "Every formula" is not answered with some of them; the details say what to do.
+        let all = context_verify(request(serde_json::json!({})));
+        let details = refusal(all.expect_err("every formula is asked for"));
+        assert!(details.is_some_and(|d| d.contains("name one in `formula` (good)")));
+
+        let synth = |formula: &str| {
+            super::context_synthesize_handler_impl(request(
+                serde_json::json!({ "automaton": "A", "formula": formula }),
+            ))
+        };
+        let _ = synth("good").expect("the supported formula is synthesised");
+        refusal(synth("refused").expect_err("the refused formula is asked for"));
+
+        let summary = super::context_summarize_handler_impl(request(serde_json::json!({})))
+            .expect("summarized")
+            .0
+            .summary;
+        let graphs = super::context_graphs_handler_impl(request(
+            serde_json::json!({ "include_controllers": true }),
+        ))
+        .expect("drawn")
+        .0;
+        for listed in [&summary, &graphs.context] {
+            assert_eq!(
+                listed.refused_formulas.keys().collect::<Vec<_>>(),
+                ["refused"]
+            );
+        }
+    }
+
     /// mununu#994 — under a `file_root`, an inline source's `` `include `` may name only a file
     /// sent with the request; the refusal names each directive by source and line. Without a
     /// root the source is taken as given. On the parent the absolute include went through to
@@ -9219,6 +9297,69 @@ endmodule
         );
     }
 
+    /// mununu#1460 and mununu#1475 end to end: the bench reads the signals the property reads
+    /// and starts where the trace starts.
+    ///
+    /// | the design | on the parent | now |
+    /// |---|---|---|
+    /// | `assign y = q + d`, `q == 2 \|-> y != 9` | the failing cycle's `d` was never driven: the design's assertion did not fire, and `y` was not compared | `d = 7` is on the port before the edge: `y` is compared at every step and the assertion fires |
+    /// | `b` behind an asynchronous reset the run does not declare, `b != 5` | the register started at 0 under Verilator: the assertion did not fire | the bench writes `b` from the trace's step 0: it fires |
+    #[test]
+    #[ignore = "requires yosys-slang + verilator (mununu-sva docker image); run with --ignored"]
+    fn e2e_x1460_the_bench_reads_the_signals_and_the_failing_cycles_inputs() {
+        let replayed = |design: &str| -> Value {
+            let auto = body(sv_verify_auto_handler_impl(request(
+                &lift_of(design, false),
+                json!({ "resets": ["rst_n=low"], "emit_testbench": true, "replay": true }),
+            )))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+            let row = auto["properties"]
+                .as_array()
+                .expect("properties")
+                .iter()
+                .find(|p| p["outcome"] == "violated")
+                .unwrap_or_else(|| panic!("no violated row: {auto:#}"))
+                .clone();
+            let replay = row["trace"]["replay"].clone();
+            assert!(replay.is_object(), "the row carries a replay: {row:#}");
+            replay
+        };
+
+        let comb = "\
+module top(input logic clk, input logic rst_n, input logic [3:0] d, output logic [3:0] q, output logic [3:0] y);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) q <= 4'd0; else q <= q + 4'd1;
+  assign y = q + d;
+  a_y: assert property (@(posedge clk) q == 4'd2 |-> y != 4'd9);
+endmodule
+";
+        let replay = replayed(comb);
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("check(2, \"y\", (uint64_t)dut->rootp->top__DOT__y, 9ull);"),
+            "the signal is compared at the failing cycle:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["assertion"], "fired", "{result:#}");
+
+        let unnamed = "\
+module top(input logic clk, input logic rst_n, input logic clr_n, output logic armed, output logic [3:0] b);
+  always_ff @(posedge clk or negedge rst_n) if (!rst_n) armed <= 1'b0; else armed <= 1'b1;
+  always_ff @(posedge clk or negedge clr_n) if (!clr_n) b <= 4'd0; else b <= 4'd3;
+  a_not_five: assert property (@(posedge clk) b != 4'd5);
+endmodule
+";
+        let replay = replayed(unnamed);
+        let bench = replay["testbench"]["tb_cpp"].as_str().expect("a bench");
+        assert!(
+            bench.contains("dut->rootp->top__DOT__b = 5ull; // starts at any value: the trace's"),
+            "the register behind `b` starts where the trace starts:\n{bench}"
+        );
+        let result = &replay["result"];
+        assert_eq!(result["outcome"], "match", "{result:#}");
+        assert_eq!(result["assertion"], "fired", "{result:#}");
+    }
+
     /// mununu#1207 end to end: the registers of a nested generate loop and of an instance
     /// array are compared under Verilator through its own names for
     /// them, and the report uses one name for each.
@@ -9860,18 +10001,24 @@ endmodule
         assert!(kinds.contains(&"design-not-lifted"), "{kinds:?}");
         assert!(!kinds.contains(&"abstraction-posture"), "{kinds:?}");
 
-        // The control: with its assertion the design reaches the lift, which refuses it.
-        let refusal = body(sv_verify_auto_handler_impl(request(
+        // The control: with its assertion the design reaches the lift, and the report names its
+        // two clocks (mununu#1487).
+        let answer = body(sv_verify_auto_handler_impl(request(
             &lift_of(TWO_CLOCKS, false),
             json!({}),
         )))
-        .expect_err("two clock domains without the opt-in");
-        assert!(refusal.contains("2 clock domains"), "{refusal}");
+        .expect("lifted, each clock ticking on its own");
+        assert_eq!(answer["properties"].as_array().map(Vec::len), Some(1));
+        assert!(answer["diagnostics"]["not_lifted"].is_null(), "{answer:#}");
+        assert_eq!(
+            answer["diagnostics"]["independent_clocks"],
+            json!(["clk_a", "clk_b"])
+        );
     }
 
-    /// The refusal the opt-in answers is unchanged on every route of the table: without the
-    /// opt-in each refuses the two-clock design, counting the domains and naming the flag its
-    /// own request takes (`lift.merge_clock_domains`).
+    /// Without the opt-in every route of the table but one refuses the two-clock design, naming
+    /// its clocks and the flag its own request takes (`lift.merge_clock_domains`). The one is
+    /// `sv/plan`: it plans `sv verify-auto`, which gives each clock its own tick (mununu#1487).
     #[test]
     #[ignore = "requires yosys-slang (mununu-sva docker image); run with --ignored"]
     fn e2e_x1181_without_the_opt_in_a_two_clock_design_is_still_refused() {
@@ -9879,13 +10026,20 @@ endmodule
         assert_eq!(rows.len(), 11, "the routes and modes of the reporting test");
         for (route, answer) in rows {
             let refusal = match answer {
+                Ok(plan) if route == "sv/plan" => {
+                    let notes = plan["lift_notes"].to_string();
+                    assert!(notes.contains("clocks-tick-independently"), "{plan:#}");
+                    continue;
+                }
+                Err(refusal) if route == "sv/plan" => panic!("{route}: refused: {refusal}"),
                 Err(refusal) => refusal,
                 Ok(response) => {
                     panic!("{route}: lifted two clock domains without the opt-in: {response:#}")
                 }
             };
             assert!(
-                refusal.contains("2 clock domains")
+                refusal.contains("clk_a")
+                    && refusal.contains("clk_b")
                     && refusal.contains("--merge-clock-domains")
                     && refusal.contains("lift.merge_clock_domains"),
                 "{route}: {refusal}"

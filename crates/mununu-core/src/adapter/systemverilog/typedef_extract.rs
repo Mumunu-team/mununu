@@ -59,14 +59,17 @@ pub struct TypedefEnum {
     /// Encodings admissible by the bit-width but NOT in the named-variant set.
     /// E.g. for `boot_fsm_state_e` (width=3, named={0,1,2,3,4}): `[5, 6, 7]`.
     pub unmatched_encodings: Vec<u64>,
+    /// Why this typedef cannot give a signal its values, when it cannot: a width or a value
+    /// this scanner does not read, or more encodings than an abstraction lists. The widening
+    /// leaves the signal as the sidecar wrote it and says so.
+    pub unusable: Option<String>,
 }
 
-impl TypedefEnum {
-    /// Total number of admissible encodings under the bit-width (2^width).
-    pub fn total_encodings(&self) -> u64 {
-        1u64 << self.width
-    }
+/// The widest enum whose encodings are listed one by one. An enum with no declared width is an
+/// `int` (32 bits), and listing its encodings would take the machine's memory.
+const MAX_LISTED_WIDTH: u32 = 16;
 
+impl TypedefEnum {
     /// Emit `(variant_name, value)` pairs for *all* admissible encodings,
     /// including unmatched ones (named with the `UNMATCHED_<n>` convention).
     /// Used to construct a complete abstraction set for the sidecar.
@@ -135,26 +138,51 @@ fn find_typedef_enum_blocks(source: &str) -> Vec<TypedefEnum> {
     let cleaned = strip_all_comments(source);
     let mut out = Vec::new();
     for cap in TYPEDEF_ENUM_RE.captures_iter(&cleaned) {
-        let name = cap.name("name").unwrap().as_str().to_string();
-        let body = cap.name("body").unwrap().as_str();
-        let width = match (cap.name("msb"), cap.name("lsb")) {
-            (Some(msb), Some(lsb)) => {
-                let m: u32 = msb.as_str().parse().unwrap_or(0);
-                let l: u32 = lsb.as_str().parse().unwrap_or(0);
-                m.max(l) - m.min(l) + 1
-            }
-            _ => 32, // default SV int width when none declared
+        let name = cap
+            .name("name")
+            .expect("the pattern matches only with this group")
+            .as_str()
+            .to_string();
+        let body = cap
+            .name("body")
+            .expect("the pattern matches only with this group")
+            .as_str();
+        let declared = match (cap.name("msb"), cap.name("lsb")) {
+            (Some(msb), Some(lsb)) => width_of(msb.as_str(), lsb.as_str()),
+            _ => Some(32), // an enum with no declared base type is an `int`
         };
-        let variants = parse_variant_body(body);
-        let unmatched = compute_unmatched(&variants, width);
+        let (variants, unread_value) = parse_variant_body(body);
+        let unusable = match (declared, unread_value) {
+            (None, _) => Some("its declared range is too large to read".to_string()),
+            (_, Some(v)) => Some(format!(
+                "the value `{v}` is not a number written in the source"
+            )),
+            (Some(w), None) if w > MAX_LISTED_WIDTH => Some(format!(
+                "it is {w} bits wide, and the encodings of an enum are listed up to \
+                 {MAX_LISTED_WIDTH} bits"
+            )),
+            _ => None,
+        };
+        let width = declared.unwrap_or(u32::MAX);
+        let unmatched = match unusable {
+            Some(_) => Vec::new(),
+            None => compute_unmatched(&variants, width),
+        };
         out.push(TypedefEnum {
             type_name: name,
             width,
             variants,
             unmatched_encodings: unmatched,
+            unusable,
         });
     }
     out
+}
+
+/// The width of a `[msb:lsb]` range, or `None` when it does not fit the machine's numbers.
+fn width_of(msb: &str, lsb: &str) -> Option<u32> {
+    let (m, l): (u32, u32) = (msb.parse().ok()?, lsb.parse().ok()?);
+    m.abs_diff(l).checked_add(1)
 }
 
 /// Strip SV line comments (`// …`) and block comments (`/* … */`) from
@@ -196,7 +224,11 @@ pub(super) fn strip_all_comments(source: &str) -> String {
 /// Splits on commas, then for each item extracts `NAME` and optional `= VALUE`.
 /// Variants without `= VALUE` get the sequential index (starting from the
 /// last explicit value + 1, or 0 if none have been seen yet).
-fn parse_variant_body(body: &str) -> Vec<(String, u64)> {
+///
+/// The second value is the first explicit value that is not a literal (a parameter, an
+/// expression): the variants after it have no known value either, so the caller must not use
+/// the list.
+fn parse_variant_body(body: &str) -> (Vec<(String, u64)>, Option<String>) {
     let mut out = Vec::new();
     let mut next_implicit: u64 = 0;
 
@@ -220,13 +252,16 @@ fn parse_variant_body(body: &str) -> Vec<(String, u64)> {
             continue;
         }
         let value = match value_part {
-            Some(v) => parse_sv_literal(v).unwrap_or(next_implicit),
+            Some(v) => match parse_sv_literal(v) {
+                Some(value) => value,
+                None => return (out, Some(v.to_string())),
+            },
             None => next_implicit,
         };
         out.push((name, value));
-        next_implicit = value + 1;
+        next_implicit = value.wrapping_add(1);
     }
-    out
+    (out, None)
 }
 
 /// Parse a SystemVerilog integer literal:
@@ -247,11 +282,9 @@ pub(super) fn parse_sv_literal(s: &str) -> Option<u64> {
     // Split on apostrophe to find base specifier
     if let Some(apos_idx) = s.find('\'') {
         let after_apos = &s[apos_idx + 1..];
-        if after_apos.is_empty() {
-            return None;
-        }
-        let base_char = after_apos.chars().next().unwrap().to_ascii_lowercase();
-        let digits = &after_apos[1..];
+        let mut after = after_apos.chars();
+        let base_char = after.next()?.to_ascii_lowercase();
+        let digits = after.as_str();
         match base_char {
             'b' => u64::from_str_radix(digits, 2).ok(),
             'd' => digits.parse::<u64>().ok(),
@@ -267,11 +300,7 @@ pub(super) fn parse_sv_literal(s: &str) -> Option<u64> {
 /// Compute the encodings admissible by `width` but not in the named-variant set.
 /// Returns the list in ascending order.
 fn compute_unmatched(variants: &[(String, u64)], width: u32) -> Vec<u64> {
-    let total = if width >= 64 {
-        return Vec::new(); // bail on widths we can't represent
-    } else {
-        1u64 << width
-    };
+    let total = 1u64 << width; // the caller lists at most `MAX_LISTED_WIDTH` bits
     let named: std::collections::BTreeSet<u64> = variants.iter().map(|(_, v)| *v).collect();
     let mut out = Vec::new();
     for v in 0..total {
@@ -304,7 +333,6 @@ mod tests {
             .get("boot_fsm_state_e")
             .expect("boot_fsm_state_e must be found");
         assert_eq!(td.width, 3);
-        assert_eq!(td.total_encodings(), 8);
         assert_eq!(
             td.variants,
             vec![
@@ -358,7 +386,6 @@ mod tests {
         let map = extract_typedef_enums(source);
         let td = map.get("simple_state_t").unwrap();
         assert_eq!(td.width, 2);
-        assert_eq!(td.total_encodings(), 4);
         assert_eq!(
             td.variants,
             vec![
@@ -415,6 +442,31 @@ mod tests {
         assert_eq!(td.width, 3);
         // Named values: {0, 1, 2, 3, 4, 6, 7} → unmatched: {5}
         assert_eq!(td.unmatched_encodings, vec![5]);
+    }
+
+    /// mununu#966 — every way a typedef cannot give its values says so; none reads as another
+    /// enum, and an enum with no width does not list the 2^32 encodings of an `int`.
+    #[test]
+    fn x966_a_typedef_that_cannot_be_listed_says_why() {
+        for (decl, why) in [
+            ("typedef enum { A, B } t;", "32 bits wide"),
+            ("typedef enum logic [16:0] { A, B } t;", "17 bits wide"),
+            ("typedef enum logic [4294967295:0] { A, B } t;", "too large"),
+            (
+                "typedef enum logic [99999999999:0] { A, B } t;",
+                "too large",
+            ),
+            ("typedef enum logic [1:0] { A = FIRST, B } t;", "`FIRST`"),
+        ] {
+            let map = extract_typedef_enums(decl);
+            let td = &map["t"];
+            let said = td.unusable.as_deref().unwrap_or("");
+            assert!(said.contains(why), "{decl}: {said}");
+            assert!(td.unmatched_encodings.is_empty(), "{decl}");
+        }
+        let map = extract_typedef_enums("typedef enum logic [15:0] { A, B } t;");
+        assert_eq!(map["t"].unusable, None);
+        assert_eq!(map["t"].all_encodings().len(), 1 << 16);
     }
 
     #[test]
@@ -520,5 +572,8 @@ mod tests {
         assert_eq!(parse_sv_literal("42"), Some(42));
         assert_eq!(parse_sv_literal("8'b1010_0101"), Some(0b1010_0101));
         assert_eq!(parse_sv_literal(""), None);
+        assert_eq!(parse_sv_literal("8'"), None);
+        // mununu#966 — the base was skipped as one BYTE, so a non-ASCII one panicked.
+        assert_eq!(parse_sv_literal("8'é0"), None);
     }
 }

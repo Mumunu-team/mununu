@@ -6,10 +6,13 @@
 //! The engines decide on the lifted model; this replays their trace on the RTL with an
 //! independent simulator, compiled from the user's sources. The testbench holds the reset for one
 //! cycle (the lift's reset state is the state after one held-reset cycle), checks that state,
-//! then for each step drives the trace's inputs, ticks the clock once and compares every register
-//! the trace names with the next state. Under `--assert` Verilator also evaluates the design's
+//! then for each step drives the trace's inputs, compares the signals the property reads (once
+//! the design has settled on those inputs), ticks the clock once and compares every register
+//! the trace names with the next state. The last step's inputs are driven too, before the edge
+//! at which the assertions sample it. Under `--assert` Verilator also evaluates the design's
 //! own (and bound) assertions, so a safety counterexample shows the assertion firing at the
-//! reported cycle.
+//! reported cycle. On a design with several independent clocks (mununu#1487) a step raises
+//! together the clocks the trace says tick there, and no other.
 //!
 //! **Name mapping.** A register is read as the port `dut->NAME` when it is a top-level port, and
 //! otherwise through `--public-flat-rw` as `dut->rootp->TOP__DOT__a__DOT__b` for the flat name
@@ -27,6 +30,7 @@
 //! the reason; a single port or register outside it is left out and listed in `skipped`.
 
 use crate::adapter::btor2::cex_value::CexValue;
+use crate::adapter::btor2::tick_model::TickClock;
 use crate::adapter::slang::verify_auto::ExactCounterexample;
 
 /// The generated files and what they check.
@@ -73,6 +77,11 @@ pub struct ReplayDesign<'a> {
     /// input's value when the clock falls. The bench then raises the clock, drives those
     /// inputs, lowers it, and compares with the clock low.
     pub both_edges: bool,
+    /// mununu#1487 — the clocks that tick on their own, when the model has one free tick per
+    /// clock (empty otherwise). A state is then the design with every clock at its idle level,
+    /// and a step raises together exactly the clocks the trace says tick there; `clock` is not
+    /// used.
+    pub ticks: &'a [TickClock],
 }
 
 /// A cell the verifier added to the model ([`crate::trace::is_monitor_cell`]): a `$past`
@@ -85,8 +94,15 @@ fn added_cell(name: &str) -> bool {
 /// A name the bench leaves alone without calling it unreadable: a cell the verifier added, or
 /// a name with a `$` that is not a scope index ([`member_path`]) — what the synthesis names its
 /// own cells (`$auto$…`, `u.sv2v_cast_2$result`).
+///
+/// mununu#1459 — and a cell the design gives no name, which a path lists under the model's own
+/// name (`state_<nid>`, `input_<nid>`): the design has no signal of that name.
 fn synthetic(name: &str) -> bool {
-    added_cell(name) || (name.contains('$') && member_path(name).is_none())
+    added_cell(name) || model_named(name) || (name.contains('$') && member_path(name).is_none())
+}
+
+fn model_named(name: &str) -> bool {
+    crate::adapter::btor2::parser::is_generated_cell_name(name)
 }
 
 /// Why a cell [`synthetic`] names is not compared (the `skipped` entry after the name). A cell
@@ -95,6 +111,8 @@ fn synthetic(name: &str) -> bool {
 fn synthetic_reason(name: &str) -> &'static str {
     if added_cell(name) {
         "not an RTL signal"
+    } else if model_named(name) {
+        NO_DESIGN_NAME
     } else {
         UNREADABLE_REGISTER
     }
@@ -396,8 +414,12 @@ pub fn bench_refusal(design: &ReplayDesign<'_>) -> Option<BenchRefusal> {
     if !bad.is_empty() {
         return Some(BenchRefusal::Sources(bad));
     }
-    if !plain_name(design.clock) {
-        return Some(BenchRefusal::Clock(design.clock.to_string()));
+    let clocks = design.ticks.iter().map(|t| t.input.as_str());
+    if let Some(c) = std::iter::once(design.clock)
+        .chain(clocks)
+        .find(|c| !plain_name(c))
+    {
+        return Some(BenchRefusal::Clock(c.to_string()));
     }
     design
         .resets
@@ -432,6 +454,14 @@ pub fn held_resets(gated: &[String]) -> (Vec<(String, u64)>, Vec<String>) {
 const UNWRITABLE_INPUT: &str = "an input the testbench cannot drive (its name is not letters, \
      digits and `_`) — a mununu limitation";
 /// Why a register the trace names is not compared (the `skipped` entry after the name).
+const NO_DESIGN_NAME: &str = "a register with no name of its own in the design (this is the \
+     model's name for it), so the testbench has nothing to read; a mismatch may come from its \
+     start value when the design does not reset it — a mununu limitation";
+
+const NO_DESIGN_INPUT: &str = "a free value with no name of its own in the design (this is the \
+     model's name for it), so the testbench has no port to drive; a mismatch may come from it — \
+     a mununu limitation";
+
 const UNREADABLE_REGISTER: &str = "a register the testbench cannot read (its name is not \
      letters, digits, `_`, `.`, a scope index and a final `[N]`) — a mununu limitation";
 
@@ -447,6 +477,51 @@ pub fn has_path(cex: &ExactCounterexample) -> bool {
 pub fn counterexample_testbench(
     design: &ReplayDesign<'_>,
     cex: &ExactCounterexample,
+) -> Option<ReplayBench> {
+    counterexample_testbench_with_signals(design, cex, &[])
+}
+
+/// One step's signals ([`crate::trace::TraceStep::signals`]) as the bench reads them: the
+/// design's name and the value, for those that fit 64 bits.
+pub type StepSignals = Vec<(String, u64)>;
+
+/// The signals a trace lists, each once with its width, for [`gtkwave_save_with_signals`].
+pub fn signal_names(trace: &crate::trace::Trace) -> Vec<(String, u32)> {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for c in trace.steps.iter().flat_map(|s| &s.signals) {
+        if !out.iter().any(|(n, _)| *n == c.register) {
+            out.push((c.register.clone(), c.bits));
+        }
+    }
+    out
+}
+
+/// The signals of each step of a row's trace, for [`counterexample_testbench_with_signals`].
+pub fn step_signals(trace: &crate::trace::Trace) -> Vec<StepSignals> {
+    trace
+        .steps
+        .iter()
+        .map(|step| {
+            step.signals
+                .iter()
+                .filter_map(|c| Some((c.register.clone(), c.value?)))
+                .collect()
+        })
+        .collect()
+}
+
+/// [`counterexample_testbench`] that also compares the signals the property reads
+/// (mununu#1460): `signals[i]` are the values the model gives them at step `i`, from that
+/// step's registers and inputs, so the bench reads them after it has driven step `i`'s inputs
+/// and before the clock edge. A signal that names a register the design leaves without a
+/// start value (`free_start`: the register behind an asynchronous reset the run did not
+/// declare) is first written from step 0, which is how that register's start value reaches
+/// the simulator (mununu#1475). Not compared when the model takes one step per clock period
+/// (`both_edges`); the bench says so.
+pub fn counterexample_testbench_with_signals(
+    design: &ReplayDesign<'_>,
+    cex: &ExactCounterexample,
+    signals: &[StepSignals],
 ) -> Option<ReplayBench> {
     let states: Vec<&Vec<(String, CexValue)>> = cex.prefix.iter().chain(cex.cycle.iter()).collect();
     if !has_path(cex) {
@@ -473,13 +548,28 @@ pub fn counterexample_testbench(
         .filter(|n| !n.starts_with("mununu_") && !n.contains("__"))
         .collect();
     ports.retain(|n| {
+        // mununu#1459 — an input the design gives no name (a net the lift cut free) is in the
+        // path under the model's own name; the design has no port of that name to drive.
+        if model_named(n) {
+            skipped.push(format!("{n}: {NO_DESIGN_INPUT}"));
+            return false;
+        }
         let writable = plain_name(n);
         if !writable {
             skipped.push(format!("{n}: {UNWRITABLE_INPUT}"));
         }
         writable
     });
-    ports.remove(design.clock);
+    let is_clock =
+        |name: &str| name == design.clock || design.ticks.iter().any(|t| t.input == name);
+    ports.retain(|p| !is_clock(p));
+    if !design.ticks.is_empty() && !design.ticks.iter().any(|t| t.input == design.clock) {
+        skipped.push(format!(
+            "{}: the clock given to the bench is not one of the design's independent clocks; the \
+             bench raises the clocks the trace names",
+            design.clock
+        ));
+    }
     for (r, _) in design.resets {
         ports.remove(r);
     }
@@ -521,7 +611,20 @@ pub fn counterexample_testbench(
     ));
     tb.push_str("#ifdef MUNUNU_TRACE\nstatic VerilatedVcdC* tfp = nullptr;\nstatic vluint64_t sim_time = 0;\n");
     tb.push_str("static void dump() { if (tfp) tfp->dump(sim_time++); }\n#else\nstatic void dump() {}\n#endif\n");
-    if design.both_edges {
+    if !design.ticks.is_empty() {
+        // The clocks that tick at a step rise (or fall) together, in one evaluation; then every
+        // clock is back at its idle level.
+        let all = |idle: bool| -> String {
+            let set = |t: &TickClock| format!("dut->{} = {};", t.input, u8::from(t.rising != idle));
+            design.ticks.iter().map(set).collect::<Vec<_>>().join(" ")
+        };
+        tb.push_str(&format!(
+            "static void idle() {{ {} dut->eval(); dump(); }}\n\
+             static void tick() {{ {} dut->eval(); dump(); }}\n",
+            all(true),
+            all(false)
+        ));
+    } else if design.both_edges {
         // One period from the instant before a rising edge: the rising edge, then — once the
         // inputs the falling-edge cells read are driven — the falling edge.
         tb.push_str(&format!(
@@ -546,12 +649,19 @@ pub fn counterexample_testbench(
     tb.push_str("    }\n}\n\n");
     tb.push_str("int main(int argc, char** argv) {\n");
     tb.push_str("    Verilated::commandArgs(argc, argv);\n");
+    // mununu#1543 — Verilator stops at the first failing assertion, so a trace on which another
+    // assertion of the design fails at an earlier step never reached the comparison. A `$fatal`
+    // is not counted against the limit and still ends the run.
+    tb.push_str("    // Another assertion may fail before the last step: report it and go on.\n");
+    tb.push_str("    Verilated::errorLimit(0x7fffffff);\n");
     tb.push_str(&format!("    dut = new V{top}();\n"));
     tb.push_str(
         "#ifdef MUNUNU_TRACE\n    Verilated::traceEverOn(true);\n    tfp = new VerilatedVcdC;\n",
     );
     tb.push_str("    dut->trace(tfp, 99);\n    tfp->open(\"replay.vcd\");\n#endif\n");
-    tb.push_str(&format!("    dut->{} = 0;\n", design.clock));
+    if design.ticks.is_empty() {
+        tb.push_str(&format!("    dut->{} = 0;\n", design.clock));
+    }
     let mut checks = 0usize;
     let drive = |tb: &mut String, i: usize, skipped: &mut Vec<String>| {
         for p in &ports {
@@ -591,10 +701,42 @@ pub fn counterexample_testbench(
             }
         }
     };
+    // mununu#1487 — the clocks that tick at step `i`, each to its active level; `None` when the
+    // trace gives no clock a level there.
+    let edges_of = |i: usize| -> Option<String> {
+        let level = |net: &str| {
+            let of = |cells: &Vec<(String, CexValue)>| {
+                cells
+                    .iter()
+                    .find(|(n, _)| n == net)
+                    .and_then(|(_, v)| v.as_u64())
+            };
+            states
+                .get(i)
+                .and_then(|s| of(s))
+                .or_else(|| cex.inputs.get(i).and_then(of))
+        };
+        let levels: Vec<Option<u64>> = design.ticks.iter().map(|t| level(&t.input)).collect();
+        levels.iter().any(Option::is_some).then(|| {
+            design
+                .ticks
+                .iter()
+                .zip(levels)
+                .filter(|(t, l)| t.ticks(*l))
+                .map(|(t, _)| format!("    dut->{} = {};\n", t.input, u8::from(t.rising)))
+                .collect()
+        })
+    };
     // One trace step on the bench.
     let step = |tb: &mut String, i: usize, skipped: &mut Vec<String>| {
         drive(tb, i, skipped);
-        if design.both_edges {
+        if !design.ticks.is_empty() {
+            // The inputs settle before the edges: a clock and a data input that change in one
+            // evaluation race in a simulator.
+            tb.push_str("    dut->eval();\n");
+            tb.push_str(&edges_of(i).unwrap_or_default());
+            tb.push_str("    dut->eval(); dump();\n    idle();\n");
+        } else if design.both_edges {
             tb.push_str("    rise();\n");
             drive_fall(tb, i, skipped);
             tb.push_str("    fall();\n");
@@ -602,7 +744,9 @@ pub fn counterexample_testbench(
             tb.push_str("    tick();\n");
         }
     };
-    if design.both_edges {
+    if !design.ticks.is_empty() {
+        tb.push_str("    idle();\n");
+    } else if design.both_edges {
         tb.push_str("    dut->eval();\n");
     }
     // The reset cycle: every held reset asserted, one tick, every one released. The model's
@@ -612,7 +756,12 @@ pub fn counterexample_testbench(
             tb.push_str(&format!("    dut->{r} = {active};\n"));
         }
         drive(&mut tb, 0, &mut skipped);
-        tb.push_str("    tick();\n");
+        if design.ticks.is_empty() {
+            tb.push_str("    tick();\n");
+        } else {
+            // Every clock ticks while the resets are held, as in the model's start state.
+            tb.push_str("    dut->eval();\n    tick();\n    idle();\n");
+        }
         for (r, active) in design.resets {
             tb.push_str(&format!("    dut->{r} = {};\n", u64::from(*active == 0)));
         }
@@ -623,7 +772,7 @@ pub fn counterexample_testbench(
                    skipped: &mut Vec<String>,
                    checks: &mut usize| {
         for (name, v) in state {
-            if synthetic(name) || ports.contains(name) || name == design.clock {
+            if synthetic(name) || ports.contains(name) || is_clock(name) {
                 if synthetic(name) && !skipped.iter().any(|s| s.starts_with(name.as_str())) {
                     skipped.push(format!("{name}: {}", synthetic_reason(name)));
                 }
@@ -649,7 +798,7 @@ pub fn counterexample_testbench(
         if !design.free_start.iter().any(|free| free == name)
             || synthetic(name)
             || ports.contains(name)
-            || name == design.clock
+            || is_clock(name)
         {
             continue;
         }
@@ -675,17 +824,79 @@ pub fn counterexample_testbench(
             written += 1;
         }
     }
+    // mununu#1475 — a signal the property reads that is such a register in the design (the
+    // model holds it as a mux over a cell with no name): its value at step 0 is the
+    // register's start value while that reset is inactive, and what the reset gives while it
+    // is active.
+    for (name, x) in signals.first().into_iter().flatten() {
+        if design.free_start.iter().any(|free| free == name)
+            && !states[0].iter().any(|(n, _)| n == name)
+            && !ports.contains(name)
+            && readable_register(name)
+            && !synthetic(name)
+        {
+            tb.push_str(&format!(
+                "    {} = {x}ull; // starts at any value: the trace's\n",
+                accessor(top, name, &ports)
+            ));
+            written += 1;
+        }
+    }
     if written > 0 {
         tb.push_str("    dut->eval();\n");
         tb.push_str(&format!(
             "    std::printf(\"start values written from the trace: {written} register(s) the design does not initialise\\n\");\n"
         ));
     }
+    // mununu#1460 — the signals of step `i`, read once the step's inputs are on the ports.
+    let compare_signals_here = !design.both_edges;
+    if design.both_edges && signals.iter().any(|s| !s.is_empty()) {
+        skipped.push(
+            "the signals the property reads: not compared when the model takes one step per \
+             clock period (a property clocked on both edges) — a mununu limitation"
+                .to_string(),
+        );
+    }
+    let compare_signals =
+        |tb: &mut String, i: usize, skipped: &mut Vec<String>, checks: &mut usize| {
+            if !compare_signals_here {
+                return;
+            }
+            let Some(at) = signals.get(i).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            tb.push_str("    dut->eval();\n");
+            for (name, x) in at {
+                if synthetic(name) || !readable_register(name) {
+                    if !skipped.iter().any(|s| s.starts_with(name.as_str())) {
+                        skipped.push(format!("{name}: {UNREADABLE_REGISTER}"));
+                    }
+                    continue;
+                }
+                tb.push_str(&format!(
+                    "    check({i}, \"{name}\", (uint64_t){}, {x}ull);\n",
+                    accessor(top, name, &ports)
+                ));
+                *checks += 1;
+            }
+        };
     compare(&mut tb, 0, states[0], &mut skipped, &mut checks);
-    for i in 0..states.len().saturating_sub(1) {
+    let last = states.len().saturating_sub(1);
+    let has_signals =
+        |i: usize| compare_signals_here && signals.get(i).is_some_and(|s| !s.is_empty());
+    for i in 0..last {
+        if has_signals(i) {
+            drive(&mut tb, i, &mut skipped);
+            compare_signals(&mut tb, i, &mut skipped, &mut checks);
+        }
         step(&mut tb, i, &mut skipped);
         compare(&mut tb, i + 1, states[i + 1], &mut skipped, &mut checks);
     }
+    // mununu#1460 — the failing cycle's own inputs, before the edge at which the design's
+    // assertions sample it: a property that reads an input there (`q == 2 |-> q + d != 9`)
+    // was sampled with the inputs of the step before, and did not fire.
+    drive(&mut tb, last, &mut skipped);
+    compare_signals(&mut tb, last, &mut skipped, &mut checks);
     tb.push_str("    std::printf(mismatches ? \"MISMATCH (%d)\\n\" : \"MATCH\\n\", mismatches);\n");
     tb.push_str("    std::fflush(stdout);\n");
     tb.push_str(
@@ -694,7 +905,17 @@ pub fn counterexample_testbench(
     tb.push_str(
         "    // violation is reported here by Verilator (--assert) as `Assertion failed`.\n",
     );
-    tb.push_str("    tick();\n");
+    if design.ticks.is_empty() {
+        tb.push_str("    tick();\n");
+    } else {
+        // Only the clocks that tick at the last step: an assertion on another clock is not
+        // sampled there.
+        tb.push_str("    dut->eval();\n");
+        match edges_of(last) {
+            Some(edges) => tb.push_str(&format!("{edges}    dut->eval(); dump();\n")),
+            None => tb.push_str("    tick();\n"),
+        }
+    }
     tb.push_str("#ifdef MUNUNU_TRACE\n    if (tfp) { tfp->close(); delete tfp; }\n#endif\n");
     tb.push_str("    delete dut;\n    return mismatches ? 1 : 0;\n}\n");
     skipped.sort();
@@ -754,6 +975,97 @@ mod tests {
         CexValue::from_u128(x as u128, bits)
     }
 
+    /// mununu#1487 — with a tick per clock a step raises exactly the clocks that tick there, in
+    /// one evaluation after the inputs have settled; the reset cycle ticks all of them; the
+    /// last step raises the ones that tick there and no other.
+    #[test]
+    fn x1487_the_bench_raises_the_clocks_that_tick_at_the_step() {
+        let clock = |input: &str, rising| TickClock {
+            input: input.into(),
+            rising,
+        };
+        let ticks = [clock("clk_a", true), clock("clk_b", false)];
+        let inputs = |a: u64, b: u64| {
+            vec![
+                ("clk_a".to_string(), v(a, 1)),
+                ("clk_b".to_string(), v(b, 1)),
+                ("d".to_string(), v(a, 1)),
+            ]
+        };
+        let state = |q: u64| vec![("q".to_string(), v(q, 4))];
+        let cex = ExactCounterexample {
+            prefix: vec![state(0), state(1), state(1), state(2)],
+            cycle: vec![],
+            // a alone; b alone (it falls); both; neither... the last step: b alone.
+            inputs: vec![inputs(1, 1), inputs(0, 0), inputs(1, 0), inputs(0, 0)],
+            unreachable_target: vec![],
+        };
+        let resets = [("rst_n".to_string(), 0)];
+        let sources = ["two.sv".to_string()];
+        let design = |clock| ReplayDesign {
+            top: "two",
+            clock,
+            resets: &resets,
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            include_dirs: &[],
+            both_edges: false,
+            ticks: &ticks,
+        };
+        let bench = counterexample_testbench(&design("clk_a"), &cex).expect("a bench");
+        let tb = &bench.tb_cpp;
+        assert!(
+            tb.contains(
+                "static void idle() { dut->clk_a = 0; dut->clk_b = 1; dut->eval(); dump(); }"
+            ),
+            "{tb}"
+        );
+        assert!(
+            tb.contains(
+                "static void tick() { dut->clk_a = 1; dut->clk_b = 0; dut->eval(); dump(); }"
+            ),
+            "{tb}"
+        );
+        let body = &tb[tb.find("int main").expect("main")..];
+        let edges: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("dut->clk_") || *l == "idle();" || *l == "tick();")
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                "idle();",
+                "tick();",
+                "idle();", // the reset cycle
+                "dut->clk_a = 1;",
+                "idle();",
+                "dut->clk_b = 0;",
+                "idle();",
+                "dut->clk_a = 1;",
+                "dut->clk_b = 0;",
+                "idle();",
+                "dut->clk_b = 0;", // the last step
+            ]
+        );
+        assert!(
+            !bench.skipped.iter().any(|s| s.contains("clk")),
+            "{:?}",
+            bench.skipped
+        );
+        let save = gtkwave_save(&design("clk_a"), &cex);
+        assert_eq!(save.matches("TOP.two.clk_a").count(), 1, "{save}");
+        assert_eq!(save.matches("TOP.two.clk_b").count(), 1, "{save}");
+        // A clock that is none of them is not used, and the bench says so.
+        let other = counterexample_testbench(&design("sclk"), &cex).expect("a bench");
+        assert!(
+            other.skipped.iter().any(|s| s.starts_with("sclk: ")),
+            "{:?}",
+            other.skipped
+        );
+    }
+
     /// The testbench resets, checks the reset state, drives each step's inputs (a sampled input
     /// cell takes precedence over `$next`), compares every RTL register after each tick, and
     /// leaves the synthetic cells out.
@@ -790,6 +1102,7 @@ mod tests {
                 sources: &sources,
                 include_dirs: &dirs,
                 both_edges: false,
+                ticks: &[],
             },
             &cex,
         )
@@ -856,6 +1169,7 @@ mod tests {
                     sources: &sources,
                     include_dirs: &[],
                     both_edges,
+                    ticks: &[],
                 },
                 &cex,
             )
@@ -916,6 +1230,7 @@ mod tests {
                 sources: &sources,
                 include_dirs: &[],
                 both_edges: false,
+                ticks: &[],
             },
             &cex,
         )
@@ -961,11 +1276,206 @@ mod tests {
                     sources: &[],
                     include_dirs: &[],
                     both_edges: false,
+                    ticks: &[],
                 },
                 &cex
             )
             .is_none()
         );
+    }
+
+    /// mununu#1459 — a path lists a register the design gives no name under the model's own
+    /// name. The bench compares the named register and leaves that one out, saying why: the
+    /// design has no signal `state_11` to read, and a `check` on it would not compile.
+    #[test]
+    fn x1459_a_register_under_the_models_own_name_is_not_compared_and_the_bench_says_so() {
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let cex = ExactCounterexample {
+            prefix: vec![
+                vec![("state_q".into(), v(0, 3)), ("state_11".into(), v(5, 4))],
+                vec![("state_q".into(), v(1, 3)), ("state_11".into(), v(3, 4))],
+            ],
+            cycle: vec![],
+            inputs: vec![vec![("input_7".into(), v(1, 1))], vec![]],
+            unreachable_target: vec![],
+        };
+        let b = counterexample_testbench(
+            &ReplayDesign {
+                top: "rod",
+                clock: "clk",
+                resets: &[],
+                unread_resets: &[],
+                free_start: &[],
+                sources: &sources,
+                include_dirs: &[],
+                both_edges: false,
+                ticks: &[],
+            },
+            &cex,
+        )
+        .expect("a bench");
+        assert_eq!(b.checks, 2, "state_q at both cycles");
+        // Named only in the bench's "not compared" comment: no statement reads or drives it.
+        for line in b
+            .tb_cpp
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+        {
+            assert!(
+                !line.contains("state_11") && !line.contains("input_7"),
+                "{line}"
+            );
+        }
+        let said: Vec<&String> = b
+            .skipped
+            .iter()
+            .filter(|s| s.starts_with("state_11: "))
+            .collect();
+        assert_eq!(said.len(), 1, "{:?}", b.skipped);
+        assert!(said[0].contains(NO_DESIGN_NAME));
+        assert!(
+            b.skipped
+                .iter()
+                .any(|s| s.starts_with("input_7: ") && s.contains(NO_DESIGN_INPUT)),
+            "{:?}",
+            b.skipped
+        );
+    }
+
+    /// mununu#1460 — what varies is what the bench does with a step's signals, and when.
+    /// One edge per step: the step's inputs go on the ports, the design settles, the signals
+    /// are read, then the clock ticks; the last step's inputs are driven too, before the edge
+    /// the assertions sample. A signal that names a register the design does not initialise
+    /// is written from step 0 (mununu#1475). One step per clock period: not compared, and the
+    /// bench says so. A name the bench cannot read is left out with the reason.
+    #[test]
+    fn x1460_the_bench_reads_a_steps_signals_after_its_inputs_and_before_the_edge() {
+        let sources = vec!["/abs/rod.sv".to_string()];
+        let cex = ExactCounterexample {
+            prefix: vec![vec![("q".into(), v(1, 4))], vec![("q".into(), v(2, 4))]],
+            cycle: vec![],
+            inputs: vec![vec![("d".into(), v(0, 4))], vec![("d".into(), v(7, 4))]],
+            unreachable_target: vec![],
+        };
+        let signals: Vec<StepSignals> = vec![
+            vec![
+                ("y".into(), 1),
+                ("b".into(), 5),
+                ("u.cast$result".into(), 0),
+            ],
+            vec![("y".into(), 9), ("b".into(), 3)],
+        ];
+        let free = vec!["b".to_string()];
+        let bench = |both_edges: bool, signals: &[StepSignals]| {
+            counterexample_testbench_with_signals(
+                &ReplayDesign {
+                    top: "rod",
+                    clock: "clk",
+                    resets: &[],
+                    unread_resets: &[],
+                    free_start: &free,
+                    sources: &sources,
+                    include_dirs: &[],
+                    both_edges,
+                    ticks: &[],
+                },
+                &cex,
+                signals,
+            )
+            .expect("a bench")
+        };
+        let b = bench(false, &signals);
+        let body: Vec<&str> = b
+            .tb_cpp
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("dut->clk = 0;"))
+            .filter(|l| {
+                l.starts_with("dut->") || l.starts_with("check(") || l.starts_with("tick()")
+            })
+            .collect();
+        assert_eq!(
+            body,
+            [
+                "dut->clk = 0;",
+                "dut->rootp->rod__DOT__b = 5ull; // starts at any value: the trace's",
+                "dut->eval();",
+                "check(0, \"q\", (uint64_t)dut->rootp->rod__DOT__q, 1ull);",
+                "dut->d = 0ull;",
+                "dut->eval();",
+                "check(0, \"y\", (uint64_t)dut->rootp->rod__DOT__y, 1ull);",
+                "check(0, \"b\", (uint64_t)dut->rootp->rod__DOT__b, 5ull);",
+                "dut->d = 0ull;",
+                "tick();",
+                "check(1, \"q\", (uint64_t)dut->rootp->rod__DOT__q, 2ull);",
+                "dut->d = 7ull;",
+                "dut->eval();",
+                "check(1, \"y\", (uint64_t)dut->rootp->rod__DOT__y, 9ull);",
+                "check(1, \"b\", (uint64_t)dut->rootp->rod__DOT__b, 3ull);",
+                "tick();",
+            ],
+            "{}",
+            b.tb_cpp
+        );
+        assert_eq!(b.checks, 6);
+        assert!(
+            b.skipped
+                .iter()
+                .any(|s| s.starts_with("u.cast$result: ") && s.contains(UNREADABLE_REGISTER)),
+            "{:?}",
+            b.skipped
+        );
+        // No signals: the failing cycle's inputs are still driven before the last edge.
+        let plain = bench(false, &[]);
+        let tail: Vec<&str> = plain
+            .tb_cpp
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("dut->d") || l.starts_with("tick()"))
+            .collect();
+        assert_eq!(
+            tail,
+            ["dut->d = 0ull;", "tick();", "dut->d = 7ull;", "tick();"]
+        );
+        assert_eq!(plain.checks, 2);
+        // One step per clock period: the signals are not compared, and the bench says so.
+        let two = bench(true, &signals);
+        assert_eq!(two.checks, 2, "{}", two.tb_cpp);
+        assert!(
+            two.skipped
+                .iter()
+                .any(|s| s.starts_with("the signals the property reads: not compared")),
+            "{:?}",
+            two.skipped
+        );
+        // The wave file lists the signals it can name, after the registers.
+        let d = ReplayDesign {
+            top: "rod",
+            clock: "clk",
+            resets: &[],
+            unread_resets: &[],
+            free_start: &[],
+            sources: &sources,
+            include_dirs: &[],
+            both_edges: false,
+            ticks: &[],
+        };
+        let gtkw = gtkwave_save_with_signals(
+            &d,
+            &cex,
+            &[
+                ("y".to_string(), 4),
+                ("u.cast$result".to_string(), 1),
+                ("q".to_string(), 4),
+            ],
+        );
+        assert!(
+            gtkw.ends_with(
+                "-signals the property reads\n@24\nTOP.rod.y[3:0]\n[pattern_trace] 1\n[pattern_trace] 0\n"
+            ),
+            "{gtkw}"
+        );
+        assert!(!gtkwave_save(&d, &cex).contains("signals the property reads"));
     }
 
     fn one_step() -> ExactCounterexample {
@@ -977,6 +1487,86 @@ mod tests {
             cycle: vec![],
             inputs: vec![vec![("go$next".into(), v(1, 1))]],
             unreachable_target: vec![],
+        }
+    }
+
+    /// mununu#1543 — what stops the simulation before the trace's last step, over the actions
+    /// another assertion can have when it fails first. Every one but `$fatal` lets the bench
+    /// reach its verdict, with the row's own assertion failing on the final state.
+    #[test]
+    #[ignore = "requires the mununu-sva image (verilator + make); run by the e2e sweep"]
+    fn e2e_x1543_another_assertion_failing_earlier_does_not_end_the_replay() {
+        let root = crate::adapter::verilator::scratch_root().expect("a scratch root");
+        let dir = tempfile::Builder::new()
+            .prefix("x1543")
+            .tempdir_in(root)
+            .expect("tempdir");
+        let cex = ExactCounterexample {
+            prefix: (0..4).map(|n| vec![("a".to_string(), v(n, 2))]).collect(),
+            cycle: vec![],
+            inputs: vec![],
+            unreachable_target: vec![],
+        };
+        let own = ExpectedAssertion {
+            at: Some(crate::trace::SourceLoc {
+                file: "one.sv".into(),
+                line: 5,
+            }),
+        };
+        for (what, action, reaches) in [
+            ("default", "", true),
+            ("error", "else $error(\"mine\")", true),
+            ("stop", "else $stop", true),
+            ("finish", "else $finish", true),
+            ("fatal", "else $fatal(1, \"mine\")", false),
+        ] {
+            let at = dir.path().join(what);
+            std::fs::create_dir_all(&at).expect("mkdir");
+            let source = at.join("one.sv");
+            std::fs::write(
+                &source,
+                format!(
+                    "module one(input logic clk, input logic rst_n, output logic [1:0] a);\n\
+                     always_ff @(posedge clk)\n\
+                     if (!rst_n) a <= 0; else a <= a + 1;\n\
+                     a_first: assert property (@(posedge clk) disable iff (!rst_n) a != 1) {action};\n\
+                     a_later: assert property (@(posedge clk) disable iff (!rst_n) a != 3);\n\
+                     endmodule\n"
+                ),
+            )
+            .expect("write");
+            let sources = vec![source.to_string_lossy().into_owned()];
+            let bench = counterexample_testbench(
+                &ReplayDesign {
+                    top: "one",
+                    clock: "clk",
+                    resets: &[("rst_n".to_string(), 0)],
+                    unread_resets: &[],
+                    free_start: &[],
+                    sources: &sources,
+                    include_dirs: &[],
+                    both_edges: false,
+                    ticks: &[],
+                },
+                &cex,
+            )
+            .expect("a bench");
+            std::fs::write(at.join("tb.cpp"), &bench.tb_cpp).expect("write");
+            std::fs::write(at.join("Makefile"), &bench.makefile).expect("write");
+            let run = run_replay(&at, false);
+            if reaches {
+                let run = run.unwrap_or_else(|e| panic!("{what}: {}", e.reason));
+                assert_eq!(run.parse.matched, Some(true), "{what}: {}", run.output);
+                assert_eq!(
+                    assertion_seen(&own, &run.parse.assertions),
+                    AssertionSeen::Fired,
+                    "{what}: {}",
+                    run.output
+                );
+            } else {
+                let reason = run.expect_err("a $fatal ends the run").reason;
+                assert!(reason.contains("one.sv:4"), "{what}: {reason}");
+            }
         }
     }
 
@@ -1065,6 +1655,7 @@ mod tests {
                     sources: &sources,
                     include_dirs: dirs,
                     both_edges: false,
+                    ticks: &[],
                 },
                 &cex,
             )
@@ -1203,6 +1794,7 @@ mod tests {
             sources: &sources,
             include_dirs: &dirs,
             both_edges: false,
+            ticks: &[],
         };
         assert_eq!(
             bench_refusal(&design),
@@ -1227,6 +1819,7 @@ mod tests {
                 sources,
                 include_dirs: &[],
                 both_edges: false,
+                ticks: &[],
             }
         }
         let spaced = &[
@@ -1294,6 +1887,7 @@ mod tests {
                     sources: &sources,
                     include_dirs: &[],
                     both_edges: false,
+                    ticks: &[],
                 },
                 &one_step(),
             );
@@ -1353,6 +1947,7 @@ mod tests {
                     sources: &sources,
                     include_dirs: &[],
                     both_edges: false,
+                    ticks: &[],
                 },
                 &one_step(),
             )
@@ -1432,6 +2027,7 @@ mod tests {
                     sources: &sources,
                     include_dirs: &[],
                     both_edges: false,
+                    ticks: &[],
                 },
                 &cex,
             )
@@ -1502,6 +2098,7 @@ mod tests {
                 sources,
                 include_dirs: &[],
                 both_edges: false,
+                ticks: &[],
             }
         }
         let rst_n = vec![("rst_n".to_string(), 0)];
@@ -1664,6 +2261,7 @@ mod tests {
             sources: &sources,
             include_dirs: &[],
             both_edges: false,
+            ticks: &[],
         };
         let state = |x: u64| -> Vec<(String, CexValue)> {
             vec![
@@ -1724,6 +2322,7 @@ mod tests {
                 sources: &sources,
                 include_dirs: &[],
                 both_edges: false,
+                ticks: &[],
             },
             &one_step(),
         )
@@ -1765,21 +2364,28 @@ pub struct ReplayParse {
     pub matched: Option<bool>,
     pub mismatches: usize,
     pub first_mismatch: Option<ReplayMismatch>,
-    /// Verilator's `Assertion failed` lines (`%Error: ` stripped): the design's own assertion
-    /// firing on the final state.
+    /// Verilator's `Assertion failed` lines after the verdict line, without their severity: the
+    /// assertions that failed on the final state. A failure printed before the verdict is at an
+    /// earlier step (mununu#1543): it says nothing of this row, and stays in the run's log.
     pub assertions: Vec<String>,
     /// `make trace` printed `wrote replay.vcd`.
     pub vcd_written: bool,
 }
 
-/// Verilator's line for a failing assertion without its prefix: the simulation time and
-/// `%Error: ` (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
-/// left in, so the `%Error: ` after it was too). Any other line is returned as it is.
+/// Verilator's line for a failing assertion without its prefix: the simulation time and the
+/// severity (`[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: …`; the time was
+/// left in, so the `%Error: ` after it was too). The severity is the one of the assertion's
+/// `else` action: `%Fatal: ` for `$fatal`. Any other line is returned as it is.
 fn assertion_line(line: &str) -> &str {
-    match line.split_once("%Error: ") {
-        Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => rest,
-        _ => line,
-    }
+    ["%Error: ", "%Fatal: ", "%Warning: ", "-Info: "]
+        .iter()
+        .find_map(|severity| match line.split_once(severity) {
+            Some((before, rest)) if before.is_empty() || before.trim_end().ends_with(']') => {
+                Some(rest)
+            }
+            _ => None,
+        })
+        .unwrap_or(line)
 }
 
 /// The assertion of the design a row's replay is expected to show failing: the row is a
@@ -1848,7 +2454,8 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
             p.matched = Some(true);
         } else if let Some(rest) = line.strip_prefix("MISMATCH (") {
             p.matched = Some(false);
-            p.mismatches = rest.trim_end_matches(')').trim().parse().unwrap_or(0);
+            // A count this reader cannot parse is still a mismatch: never zero beside `MISMATCH`.
+            p.mismatches = rest.trim_end_matches(')').trim().parse().unwrap_or(1);
         } else if let Some(rest) = line.strip_prefix("cycle ") {
             if p.first_mismatch.is_none()
                 && let Some((cyc, tail)) = rest.split_once(": ")
@@ -1864,7 +2471,9 @@ pub fn parse_replay_output(text: &str) -> ReplayParse {
                 });
             }
         } else if line.contains("Assertion failed") {
-            p.assertions.push(assertion_line(line).to_string());
+            if p.matched.is_some() {
+                p.assertions.push(assertion_line(line).to_string());
+            }
         } else if line == "wrote replay.vcd" {
             p.vcd_written = true;
         }
@@ -2037,6 +2646,16 @@ fn run_replay_within(
 /// [`readable_register`] is left out (each signal is one line of the file), and a design
 /// [`bench_refusal`] refuses has no save file (the empty string).
 pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> String {
+    gtkwave_save_with_signals(design, cex, &[])
+}
+
+/// [`gtkwave_save`] with a `signals` group: the names the property reads that are a function
+/// of the registers and inputs (mununu#1460), each `(name, bits)`.
+pub fn gtkwave_save_with_signals(
+    design: &ReplayDesign<'_>,
+    cex: &ExactCounterexample,
+    signals: &[(String, u32)],
+) -> String {
     if bench_refusal(design).is_some() {
         return String::new();
     }
@@ -2044,6 +2663,7 @@ pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> Str
     let mut inputs: Vec<(String, u32)> = Vec::new();
     for (name, v) in cex.inputs.first().into_iter().flatten() {
         if name == design.clock
+            || design.ticks.iter().any(|t| t.input == *name)
             || synthetic(name)
             || !readable_register(name)
             || !seen.insert(name.clone())
@@ -2075,7 +2695,12 @@ pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> Str
         "[treeopen] TOP.\n[treeopen] TOP.{}.\n[sst_width] 240\n[signals_width] 280\n[sst_expanded] 1\n",
         design.top
     ));
-    s.push_str(&sig(design.clock, 1));
+    if design.ticks.is_empty() {
+        s.push_str(&sig(design.clock, 1));
+    }
+    for t in design.ticks {
+        s.push_str(&sig(&t.input, 1));
+    }
     if !inputs.is_empty() {
         s.push_str("@200\n-inputs\n");
         for (n, b) in &inputs {
@@ -2085,6 +2710,16 @@ pub fn gtkwave_save(design: &ReplayDesign<'_>, cex: &ExactCounterexample) -> Str
     if !regs.is_empty() {
         s.push_str("@200\n-registers\n");
         for (n, b) in &regs {
+            s.push_str(&sig(n, *b));
+        }
+    }
+    let shown: Vec<&(String, u32)> = signals
+        .iter()
+        .filter(|(n, _)| !synthetic(n) && readable_register(n) && !seen.contains(n))
+        .collect();
+    if !shown.is_empty() {
+        s.push_str("@200\n-signals the property reads\n");
+        for (n, b) in shown {
             s.push_str(&sig(n, *b));
         }
     }
@@ -2207,6 +2842,12 @@ mod run_tests {
             "MATCH\n[0] %Error: /w/rtl/gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
         let other = "MATCH\n[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
         let other_file = "MATCH\n[0] %Error: again.sv:14: Assertion failed in TOP.gen.u.p: x\n";
+        let own = "[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
+        let another = "[0] %Error: gen.sv:9: Assertion failed in TOP.gen.p_other: x\n";
+        let earlier = format!("{another}MATCH\n{own}");
+        let too_soon = "[0] %Error: gen.sv:14: Assertion failed in TOP.gen.p_small: x\nMATCH\n";
+        let both = format!("MATCH\n{another}{own}");
+        let fatal = "MATCH\n[0] %Fatal: gen.sv:14: Assertion failed in TOP.gen.p_small: x\n";
         let quiet = "MATCH\n";
         let differs = "cycle 1: q = 0x1, trace says 0x0\nMISMATCH (1)\n";
         // (checks, expected, output) → (outcome, assertion, a note is present)
@@ -2218,8 +2859,16 @@ mod run_tests {
             &str,
             Option<&str>,
             bool,
-        ); 11] = [
+        ); 15] = [
             (4, Some(&here), fired, "match", Some("fired"), false),
+            // mununu#1543 — another assertion at an earlier step, then the row's own.
+            (4, Some(&here), &earlier, "match", Some("fired"), false),
+            // The row's own only at an earlier step: not on the final state.
+            (4, Some(&here), too_soon, "match", Some("not-fired"), true),
+            // Two on the final state, the row's own second.
+            (4, Some(&here), &both, "match", Some("fired"), false),
+            // `else $fatal(…)` as the row's own action.
+            (4, Some(&here), fatal, "match", Some("fired"), false),
             (4, Some(&here), fired_abs, "match", Some("fired"), false),
             (4, Some(&unplaced), fired, "match", Some("fired"), false),
             (4, Some(&here), quiet, "match", Some("not-fired"), true),
@@ -2314,6 +2963,7 @@ mod run_tests {
             sources: &sources,
             include_dirs: &[],
             both_edges: false,
+            ticks: &[],
         };
         let gtkw = gtkwave_save(&design, &cex);
         let signals: Vec<&str> = gtkw

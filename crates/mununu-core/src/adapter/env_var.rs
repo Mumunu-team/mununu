@@ -10,7 +10,7 @@
 //!
 //! The override is per thread, so it is seen by code the test calls on its own thread: every
 //! locator, the breadcrumb's `from_env`, the shadow dump. A read on a thread the callee spawns
-//! sees the real environment; none of the overridden reads happen there today.
+//! sees the real environment, so a test of such a read calls the reading function itself.
 
 /// The value of `name`: the current thread's test override when one is in force, else the
 /// process environment. `None` is "unset" in both cases.

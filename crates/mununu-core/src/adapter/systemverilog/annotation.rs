@@ -741,6 +741,21 @@ pub struct SignalAnnotation {
     pub note: Option<String>,
 }
 
+impl SignalAnnotation {
+    /// The typedef whose encodings this signal takes: it names one, its abstraction can hold a
+    /// list of variants, and the sidecar gives none (a list the user wrote is never replaced).
+    fn typedef_to_read(&self) -> Option<&str> {
+        let takes_variants = matches!(
+            self.abstraction,
+            SignalAbstraction::Discover | SignalAbstraction::Enum
+        );
+        let none_given = self.variants.as_ref().is_none_or(|v| v.is_empty());
+        self.type_name
+            .as_deref()
+            .filter(|_| takes_variants && none_given)
+    }
+}
+
 impl SvAnnotation {
     /// R-S1 (§Phase 9 §9.1, 2026-06-11) — compute the effective
     /// parameter override map for this annotation.
@@ -800,24 +815,12 @@ impl SvAnnotation {
     ) -> Vec<(String, String, usize)> {
         let mut applied = Vec::new();
         for sig in &mut self.signals {
-            let Some(type_name) = sig.type_name.as_deref() else {
+            let Some(type_name) = sig.typedef_to_read().map(str::to_string) else {
                 continue;
             };
-            let Some(td) = typedefs.get(type_name) else {
+            let Some(td) = typedefs.get(&type_name).filter(|t| t.unusable.is_none()) else {
                 continue;
             };
-            // Only widen when the abstraction strategy can take a
-            // variant list AND it isn't already supplied. Discover and
-            // Enum-with-empty-variants are the targets; explicit
-            // user-supplied variants are NEVER overwritten.
-            let target_strategy = matches!(
-                sig.abstraction,
-                SignalAbstraction::Discover | SignalAbstraction::Enum
-            );
-            let variants_empty = sig.variants.as_ref().map(|v| v.is_empty()).unwrap_or(true);
-            if !target_strategy || !variants_empty {
-                continue;
-            }
             // Apply the type-driven widening. Variants include the
             // synthetic UNMATCHED_<n> entries; value_map binds each
             // variant name to its numeric encoding.
@@ -832,9 +835,25 @@ impl SvAnnotation {
                     })
                     .collect(),
             );
-            applied.push((sig.name.clone(), type_name.to_string(), all.len()));
+            applied.push((sig.name.clone(), type_name, all.len()));
         }
         applied
+    }
+
+    /// The signals [`Self::apply_type_driven_widening`] leaves as the sidecar wrote them
+    /// although they name a typedef of the source: `(signal, typedef, reason)`.
+    pub fn typedefs_not_usable(
+        &self,
+        typedefs: &std::collections::HashMap<String, super::typedef_extract::TypedefEnum>,
+    ) -> Vec<(String, String, String)> {
+        self.signals
+            .iter()
+            .filter_map(|sig| {
+                let type_name = sig.typedef_to_read()?;
+                let why = typedefs.get(type_name)?.unusable.clone()?;
+                Some((sig.name.clone(), type_name.to_string(), why))
+            })
+            .collect()
     }
 
     /// R-S7 (§Phase 9 §9.1) — property-syntactic seeding. Walks every

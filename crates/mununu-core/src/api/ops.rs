@@ -12,7 +12,7 @@ use tracing::info;
 
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::models::*;
-use crate::context_dsl::RealizedContext;
+use crate::context_dsl::{RealizationError, RealizedContext, RealizedFormula};
 use crate::mu_calculus::{Environment, EvaluationOptions, Formula};
 
 /// mununu#1121 — the `details` of an "Unknown formula" `BadRequest`: the formula names the
@@ -25,6 +25,15 @@ pub(crate) fn known_formulas(realized: &RealizedContext, wanted: &str) -> String
     )
 }
 
+/// mununu#1437 — the answer to a request for a formula the context declares and mununu cannot
+/// evaluate: [`RealizedContext::formula`]'s error, which names the formula and the reason.
+pub(crate) fn refused_formula(error: RealizationError) -> ApiError {
+    ApiError::BadRequest {
+        message: error.to_string(),
+        details: None,
+    }
+}
+
 /// mununu#1121 — the `details` of an "Unknown automaton" `BadRequest`: the automaton and
 /// composition names the realised context exposes.
 pub(crate) fn known_automata(realized: &RealizedContext, wanted: &str) -> String {
@@ -33,6 +42,15 @@ pub(crate) fn known_automata(realized: &RealizedContext, wanted: &str) -> String
         "automata: {}",
         crate::adapter::candidate_list(wanted, names.iter().map(String::as_str))
     )
+}
+
+/// A predicate formula the realizer generated, not one the user declared.
+fn is_structural(formula: &RealizedFormula) -> bool {
+    formula
+        .meta
+        .comment
+        .as_ref()
+        .is_some_and(|c| c.contains("\"type\":\"structural\""))
 }
 
 /// `POST /api/v1/context/eval` and the MCP `context_eval` tool: evaluate the μ-calculus formulas
@@ -93,31 +111,52 @@ pub fn context_verify(request: ContextVerifyRequest) -> ApiResult<ContextVerifyR
 
     if let Some(ref formula_name) = effective_formula {
         // Specific formula requested
-        if !realized.formulas.contains_key(formula_name) {
-            return Err(ApiError::BadRequest {
+        let rf = realized
+            .formula(formula_name)
+            .map_err(refused_formula)?
+            .ok_or_else(|| ApiError::BadRequest {
                 message: format!("Unknown formula '{}'", formula_name),
                 details: Some(known_formulas(realized, formula_name)),
-            });
-        }
+            })?;
         if let Some(ref automaton_name) = request.automaton {
             pairs.push((formula_name.clone(), automaton_name.clone()));
         } else {
             // Use the formula's target automata
-            let rf = &realized.formulas[formula_name];
             let automata = resolve_targets(&rf.targets, realized);
             for a in automata {
                 pairs.push((formula_name.clone(), a));
             }
         }
     } else {
+        // mununu#1437 — "every formula" is not answered with some of them: a caller that reads
+        // only `results` would take the missing one for an answer.
+        if !realized.refused_formulas.is_empty() {
+            let refused: Vec<String> = realized
+                .refused_formulas
+                .iter()
+                .map(|(name, reason)| format!("formula '{name}' cannot be evaluated: {reason}"))
+                .collect();
+            let others: Vec<&str> = realized
+                .formulas
+                .values()
+                .filter(|rf| !is_structural(rf))
+                .map(|rf| rf.name.as_str())
+                .collect();
+            return Err(ApiError::BadRequest {
+                message: refused.join("; "),
+                details: Some(if others.is_empty() {
+                    "the context declares no other formula".to_string()
+                } else {
+                    format!(
+                        "the context's other formulas can be evaluated: name one in `formula` ({})",
+                        crate::adapter::candidate_list("", others)
+                    )
+                }),
+            });
+        }
         // Evaluate ALL explicit user-defined formulas (skip auto-generated structural predicates)
         for (name, rf) in &realized.formulas {
-            if rf
-                .meta
-                .comment
-                .as_ref()
-                .is_some_and(|c| c.contains("\"type\":\"structural\""))
-            {
+            if is_structural(rf) {
                 continue;
             }
             if let Some(ref automaton_name) = request.automaton {

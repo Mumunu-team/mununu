@@ -84,7 +84,7 @@ fn one_step(bits: u32) -> (Model, Environment) {
 }
 
 fn eve_wins(formula: &Formula, clts: &Model, env: &Environment) -> bool {
-    let game = build_parity_game(formula, clts, env);
+    let game = build_parity_game(formula, clts, env).expect("a game");
     let root = game.position_idx[&Position {
         state: 0,
         node: game.formula.root(),

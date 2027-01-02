@@ -73,6 +73,52 @@ pub fn pin_inputs_to_constants(content: &str, pins: &[(String, u64)]) -> (String
     (out, pinned)
 }
 
+/// The `(name, value)` pairs whose value does not fit the input they name, each as one sentence
+/// for the message. A constant wider than its sort is read truncated, so pinning one would decide
+/// the design at a value nobody asked for and report the one that was (mununu#966, the sibling of
+/// #1012 for the pins). A name that is no input of the model is not judged here.
+pub fn values_wider_than_their_input<'a>(
+    file: &crate::adapter::btor2::ast::Btor2File,
+    values: impl IntoIterator<Item = (&'a str, u64)>,
+) -> Vec<String> {
+    use crate::adapter::btor2::ast::{Node, Sort};
+    let widths: HashMap<i64, u32> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Sort {
+                sort: Sort::BitVec { width },
+            } => Some((l.nid, *width)),
+            _ => None,
+        })
+        .collect();
+    let inputs: HashMap<&str, u32> = file
+        .lines
+        .iter()
+        .filter_map(|l| match &l.node {
+            Node::Input {
+                sort,
+                symbol: Some(s),
+            } => Some((s.as_str(), *widths.get(sort)?)),
+            _ => None,
+        })
+        .collect();
+    values
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let width = *inputs.get(name)?;
+            let needed = u64::BITS - value.leading_zeros();
+            (needed > width).then(|| {
+                format!(
+                    "`{name}={value}` needs {needed} bits and `{name}` has {width} (its largest \
+                     value is {})",
+                    (1u64 << width) - 1
+                )
+            })
+        })
+        .collect()
+}
+
 /// The primary input `name` denotes: the input itself, or a yosys no-op alias of one
 /// (`<nid> uext <sort> <arg> 0 <name>`, possibly chained). A port of a sub-instance is such an
 /// alias of the net connected to it — `u_rx.rst_ni` of the top-level `rst_ni` — so a reset a
@@ -230,5 +276,32 @@ mod tests {
         let (out, pinned) = pin_inputs_to_constants(&btor2, &[("rst_n".into(), 1)]);
         assert!(out.contains("3 input 1\n"));
         assert!(pinned.is_empty());
+    }
+
+    /// mununu#966 — exact fits, the first value past them, an input wider than 64 bits, and a
+    /// name that is no input.
+    #[test]
+    fn x966_a_value_is_judged_against_the_width_of_its_input() {
+        let file = crate::adapter::btor2::parser::parse(
+            "1 sort bitvec 1\n2 sort bitvec 3\n3 sort bitvec 64\n4 sort bitvec 80\n\
+             5 input 1 a\n6 input 2 b\n7 input 3 c\n8 input 4 d\n",
+        )
+        .expect("parses");
+        let wide = |name, v| values_wider_than_their_input(&file, [(name, v)]);
+        for (name, v) in [
+            ("a", 0),
+            ("a", 1),
+            ("b", 7),
+            ("c", u64::MAX),
+            ("d", u64::MAX),
+            ("absent", u64::MAX),
+        ] {
+            assert!(wide(name, v).is_empty(), "{name}={v}: {:?}", wide(name, v));
+        }
+        assert_eq!(wide("a", 2).len(), 1);
+        assert_eq!(
+            wide("b", 8),
+            ["`b=8` needs 4 bits and `b` has 3 (its largest value is 7)"]
+        );
     }
 }

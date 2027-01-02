@@ -242,8 +242,8 @@ fn parse_error_exit_code(e: &clap::Error) -> i32 {
 }
 
 /// Map a single property verdict + the `--fail-on` policy to a process exit code.
-/// `0` = pass, `2` = violated, `3` = unknown. (`1` is a tool error, `4` unmet expectations and
-/// `64` a usage error, all via `main`.) `holds` / `skipped` / any definite-good verdict is always `0`.
+/// `0` = pass, `2` = violated, `3` = unknown. (`1` is a tool error, `4` unmet expectations,
+/// `64` a usage error and `141` a closed output, all via `main`.) `holds` / `skipped` / any definite-good verdict is always `0`.
 fn ci_exit_code(verdict: &str, fail_on: FailOn) -> i32 {
     match verdict {
         "violated" if matches!(fail_on, FailOn::Violated | FailOn::Unknown) => 2,
@@ -1306,10 +1306,9 @@ enum MayEdgeInferenceArg {
 ///
 /// surface: CLI-only — the `ic3` engine (IC3ia predicate abstraction,
 /// [`mununu_core::adapter::btor2::abs_safety::verify_safety_ic3`]) is an experimental,
-/// guarded foundation: on real designs its backward refinement stalls and it abstains
-/// (the P2.3b make-or-break finding). It is surfaced for evaluation, NOT production
-/// routing — the production safety path is `cube`. No API/UI surface until it decides
-/// real cases competitively with the cube + `native_interp`.
+/// guarded foundation: on real designs its refinement stalls and it abstains. It is surfaced
+/// for evaluation, NOT production routing — the production safety path is the `portfolio`. No
+/// API surface until it decides cases the portfolio does not.
 #[derive(Clone, Debug, Copy, clap::ValueEnum, Default)]
 enum SafetyEngineArg {
     /// The bit-level reachability portfolio (default): exact ⊕ native BMC / k-induction ⊕
@@ -1628,8 +1627,7 @@ struct Btor2VerifyArgs {
     /// not replay is in `trace_replay_failed`. This is the actionable payload for an LLM
     /// RTL-refinement loop — verdict + the exact stimulus that trips the assertion.
     ///
-    /// surface: CLI-only — a diagnostic augmentation of the CLI-only `btor2 verify`;
-    /// the default portfolio verdict remains the CLI+API+UI path.
+    /// surface: CLI + API (`witness`, `witness_max_k`).
     #[arg(long)]
     witness: bool,
     /// Cycle bound for `--witness` counterexample re-derivation (default 200).
@@ -1657,7 +1655,7 @@ struct Btor2VerifyArgs {
     /// (native's since mununu#1039), and a stopped search says where and why.
     ///
     /// surface: CLI-only — an engine-evaluation switch of the CLI-only `--bmc-only`; the
-    /// owned SAT engine reaches the API through the portfolio once it joins it (N5.4).
+    /// owned SAT engine reaches the API as a member of the portfolio.
     #[arg(long, value_enum, default_value_t = BmcEngineArg::Native)]
     bmc_engine: BmcEngineArg,
     /// With `--bmc-engine sat|sat-dyn`: on a `violated`, write the counterexample as a BTOR2
@@ -2366,10 +2364,13 @@ struct CodesignExtractCArgs {
     /// `coupling`-module rendezvous labels.
     #[arg(long = "synthesize-automaton")]
     synthesize_automaton: bool,
-    /// Phase L7: emit a top-level Driver automaton that non-
-    /// deterministically dispatches to each non-ISR entry point.
-    /// Useful for driver files with multiple entry points the
-    /// application calls in arbitrary order. Disabled by default.
+    /// Write the file's entry points as ONE automaton, `Driver`: an
+    /// idle state, and each function's register accesses as a path from
+    /// it and back (the application calls them one at a time, in any
+    /// order). For a driver file with several entry points, and needed
+    /// when two of them write the same register: one automaton per
+    /// function does not load as one model then. Interrupt handlers
+    /// stay apart. Disabled by default.
     #[arg(long = "driver-mode")]
     driver_mode: bool,
     /// Phase L8: include the bundled vendor-neutral CMSIS-minimal
@@ -2967,7 +2968,8 @@ struct SvVerifyAutoArgs {
     /// The clock port the replay testbench toggles (default: the first of `clk`, `clk_i`,
     /// `clock`, `i_clk`, `aclk`, `clk_sys` the primary source declares). A port name is a
     /// letter or `_`, then letters, digits and `_`; with another value no testbench is written
-    /// and each row says why.
+    /// and each row says why. On a design with independent clocks the testbench drives every
+    /// one of them and raises, at each step, those the trace says tick.
     #[arg(long = "tb-clock", value_name = "PORT", requires = "emit_testbench")]
     tb_clock: Option<String>,
     /// With `--emit-testbench`: build and run each testbench under Verilator (`make`, then
@@ -3676,6 +3678,12 @@ enum GraphOutputType {
 }
 
 fn main() {
+    mununu_core::closed_output::run(run_command);
+}
+
+/// Parses the command line and runs it. [`main`] wraps it, so that an output that cannot be
+/// written ends the run with a code no verdict has (mununu#1527).
+fn run_command() {
     // mununu#715 — every report this process produces (CLI `--json`, `mununu server`) carries the
     // identity of this binary.
     mununu_core::build_info::register(mununu_core::build_info::identity_from(
@@ -5935,6 +5943,18 @@ fn verify_outcome_str(outcome: &mununu_core::adapter::slang::verify_auto::Verify
     }
 }
 
+/// The clocks that tick at a step of a design with several independent ones (mununu#1487).
+fn print_ticks(step: &mununu_core::trace::TraceStep) {
+    if let Some(ticks) = &step.ticks {
+        let which = if ticks.is_empty() {
+            "none".to_string()
+        } else {
+            ticks.join(", ")
+        };
+        println!("              ticks: {which}");
+    }
+}
+
 /// `register=value` cells, comma-separated (`value` in decimal when it fits 64 bits, else hex).
 fn render_cells(cells: &[mununu_core::trace::CexCellView]) -> String {
     cells
@@ -6130,8 +6150,12 @@ fn render_verify_auto_text(
                     }
                     for step in &trace.steps {
                         println!("          [{}] {}", step.cycle, render_cells(&step.state));
+                        print_ticks(step);
                         if !step.inputs.is_empty() {
                             println!("              in: {}", render_cells(&step.inputs));
+                        }
+                        if !step.signals.is_empty() {
+                            println!("              signals: {}", render_cells(&step.signals));
                         }
                         if !step.faults.is_empty() {
                             println!("              fault: {}", render_faults(&step.faults));
@@ -6148,12 +6172,27 @@ fn render_verify_auto_text(
                             std::cmp::Ordering::Greater => "   ",
                         };
                         println!("          {marker} {}", render_cells(&step.state));
+                        if !step.signals.is_empty() {
+                            println!("              signals: {}", render_cells(&step.signals));
+                        }
                         if !step.faults.is_empty() {
                             println!("              fault: {}", render_faults(&step.faults));
                         }
                     }
                     println!("          (cycle repeats forever - the property is avoided)");
                 }
+            }
+            // mununu#1369 — a signal the property reads with no value at some steps.
+            for gap in &trace.signal_gaps {
+                let steps = if gap.from == gap.through {
+                    format!("[{}]", gap.from)
+                } else {
+                    format!("[{}..{}]", gap.from, gap.through)
+                };
+                println!(
+                    "          signal {} has no value at {steps}: {}",
+                    gap.signal, gap.reason
+                );
             }
             if let Some(hidden) = trace
                 .steps
@@ -7514,13 +7553,16 @@ fn codesign_verify(args: CodesignVerifyArgs) -> Result<(), String> {
     })?;
     let sidecar_docs: Vec<ContextDoc> = Vec::new();
     let realized = realize_documents(&context_doc, &sidecar_docs)?;
-    let formula = realized.formulas.get(&args.formula).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in composed context — expected one of: {}",
-            args.formula,
-            known_formulas(&realized, &args.formula)
-        )
-    })?;
+    let formula = realized
+        .formula(&args.formula)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in composed context — expected one of: {}",
+                args.formula,
+                known_formulas(&realized, &args.formula)
+            )
+        })?;
     let clts = realized.context.clts(&automaton_name).ok_or_else(|| {
         format!(
             "unknown automaton/composition '{automaton_name}' in composed context — expected one of: {}",
@@ -9209,6 +9251,9 @@ struct ContextSummaryOutput {
     automata: Vec<AutomatonSummaryOutput>,
     controllers: Vec<String>,
     formulas: Vec<String>,
+    /// The formulas of `formulas` mununu cannot evaluate, each with the reason (mununu#1437).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    refused_formulas: BTreeMap<String, String>,
     guard_predicates: BTreeMap<String, Vec<String>>,
 }
 
@@ -9265,6 +9310,7 @@ fn build_context_summary(
         automata,
         controllers: controllers.into_iter().collect(),
         formulas: formulas.into_iter().collect(),
+        refused_formulas: realized.refused_formulas.clone(),
         guard_predicates,
     }
 }
@@ -9312,6 +9358,9 @@ fn context_merge(args: ContextMergeArgs) -> Result<(), String> {
         println!("  μ-formulas: none");
     } else {
         println!("  μ-formulas: {}", summary.formulas.join(", "));
+    }
+    for (name, reason) in &summary.refused_formulas {
+        println!("    - {name} cannot be evaluated: {reason}");
     }
     if summary.controllers.is_empty() {
         println!("  Controllers: none");
@@ -9546,13 +9595,16 @@ fn context_eval_impl(args: ContextEvalArgs) -> Result<(), String> {
             return Ok(());
         }
     }
-    let formula = realized.formulas.get(&formula_name).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in realised context — expected one of: {}",
-            formula_name,
-            known_formulas(&realized, &formula_name)
-        )
-    })?;
+    let formula = realized
+        .formula(&formula_name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in realised context — expected one of: {}",
+                formula_name,
+                known_formulas(&realized, &formula_name)
+            )
+        })?;
     let clts = realized
         .context
         .clts(&args.automaton)
@@ -10201,13 +10253,16 @@ fn context_synthesize(args: ContextSynthesizeArgs) -> Result<(), String> {
         automaton: &args.automaton,
         allow_no_formula: false,
     })?;
-    let realized_formula = realized.formulas.get(&formula_name).ok_or_else(|| {
-        format!(
-            "unknown formula '{}' in realised context — expected one of: {}",
-            formula_name,
-            known_formulas(&realized, &formula_name)
-        )
-    })?;
+    let realized_formula = realized
+        .formula(&formula_name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "unknown formula '{}' in realised context — expected one of: {}",
+                formula_name,
+                known_formulas(&realized, &formula_name)
+            )
+        })?;
     if realized.context.clts(&args.automaton).is_none() {
         return Err(format!(
             "unknown automaton '{}' in realised context — expected one of: {}",
@@ -10591,12 +10646,15 @@ fn context_graph(args: ContextGraphArgs) -> Result<(), String> {
             .as_ref()
             .ok_or("--counterstrategy requires --automaton")?;
 
-        let rf = realized.formulas.get(formula_name).ok_or_else(|| {
-            format!(
-                "unknown formula '{formula_name}' — expected one of: {}",
-                known_formulas(&realized, formula_name)
-            )
-        })?;
+        let rf = realized
+            .formula(formula_name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "unknown formula '{formula_name}' — expected one of: {}",
+                    known_formulas(&realized, formula_name)
+                )
+            })?;
         let clts = realized.context.clts(automaton_name).ok_or_else(|| {
             format!(
                 "unknown automaton '{automaton_name}' — expected one of: {}",
@@ -11281,12 +11339,16 @@ fn emit_replay_testbenches(
     report: &mununu_core::adapter::slang::verify_auto::AutoVerifyReport,
 ) -> Result<std::collections::BTreeMap<String, CliReplayRow>, String> {
     use mununu_core::adapter::verilator::replay::{
-        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench, gtkwave_save,
-        has_path, held_resets, run_replay,
+        BenchRemedies, ReplayDesign, bench_refusal, counterexample_testbench_with_signals,
+        gtkwave_save_with_signals, has_path, held_resets, run_replay, signal_names, step_signals,
     };
     let mut emitted = std::collections::BTreeMap::new();
     let clock = match &args.tb_clock {
         Some(c) => c.clone(),
+        // The bench raises the clocks the trace names.
+        None if !report.diagnostics.independent_clocks.is_empty() => {
+            report.diagnostics.independent_clocks[0].clone()
+        }
         None => ["clk", "clk_i", "clock", "i_clk", "aclk", "clk_sys"]
             .iter()
             .find(|c| {
@@ -11353,6 +11415,7 @@ fn emit_replay_testbenches(
         sources: &units,
         include_dirs: &include_dirs,
         both_edges: report.one_step_per_clock_period(),
+        ticks: &report.diagnostics.trace_names.ticks,
     };
     // mununu#1176 — whether a bench can be generated at all depends on the design's names, not
     // on a trace: asked once, and told on every row that has a path to replay. The lift stages
@@ -11390,7 +11453,11 @@ fn emit_replay_testbenches(
             }
             continue;
         }
-        let Some(bench) = counterexample_testbench(&design, cex) else {
+        // mununu#1460 — the signals the row's property reads, as its trace lists them.
+        let row_trace = report.trace_of(p);
+        let signals = row_trace.as_ref().map(step_signals).unwrap_or_default();
+        let signal_names = row_trace.as_ref().map(signal_names).unwrap_or_default();
+        let Some(bench) = counterexample_testbench_with_signals(&design, cex, &signals) else {
             continue;
         };
         let label: String = p
@@ -11410,7 +11477,7 @@ fn emit_replay_testbenches(
         std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         std::fs::write(out.join("tb.cpp"), &bench.tb_cpp).map_err(|e| e.to_string())?;
         std::fs::write(out.join("Makefile"), &bench.makefile).map_err(|e| e.to_string())?;
-        let gtkw = gtkwave_save(&design, cex);
+        let gtkw = gtkwave_save_with_signals(&design, cex, &signal_names);
         std::fs::write(out.join("replay.gtkw"), &gtkw).map_err(|e| e.to_string())?;
         eprintln!(
             "replay testbench: {} ({} checks{})",

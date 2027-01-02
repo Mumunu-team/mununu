@@ -10,10 +10,8 @@
 //!
 //! Formula note. §10.3 writes `νZ. (p ∧ ⟨⟩Z)`. In this fixture the
 //! proposition `p` holds at every state (`p ≡ true`), so the formula
-//! reduces to `νZ. ⟨⟩Z` ("there is an infinite a-path"). mununu's
-//! μ-calculus encodes atomic propositions through modal guards
-//! (`req_cur` / `forb_cur`), not as free propositional atoms — a bare
-//! `p` evaluates to `false` everywhere (confirmed empirically). The
+//! reduces to `νZ. ⟨⟩Z` ("there is an infinite a-path"). The fixture
+//! declares no predicate `p`, so the formula is written without it. The
 //! milestone's load-bearing content is the modal `MayOnly` behavior,
 //! which `p ≡ true` leaves unchanged, so `νZ. ⟨⟩Z` is the faithful
 //! realization.

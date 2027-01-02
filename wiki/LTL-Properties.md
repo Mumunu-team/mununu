@@ -50,7 +50,7 @@ The formula is brought to negation normal form (`!G p` = `F !p`, `!(p U q)` = `!
 phi ::= b | phi && phi | b || phi | X phi | G phi | F b | b U b | b W b | b R b
 ```
 
-Safety (`G b`), response (`G(b -> F b')`), recurrence (`G F b`), bounded steps (`G(b -> X b')`) and until/weak-until over propositions are all inside it. Outside it, the formula has no exact every-path fixpoint in this form and realization fails naming the subformula:
+Safety (`G b`), response (`G(b -> F b')`), recurrence (`G F b`), bounded steps (`G(b -> X b')`) and until/weak-until over propositions are all inside it. Outside it, the formula has no exact every-path fixpoint in this form and mununu refuses it, naming the subformula. The refusal is the formula's alone: the other formulas of the document can still be evaluated, and `context summarize` lists the refused one with the reason:
 
 | refused | why | write instead |
 |---|---|---|

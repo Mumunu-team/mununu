@@ -110,13 +110,15 @@ typedef struct {
 #define UART ((volatile UART_LITE_Type *)0x40010000u)
 CMSIS_HEADER
 
+    # The header's directory is a fresh temporary one: the transcript names it
+    # `<tmp>`, so it is the same text on every machine and holds no local path.
     run "Example 8: CMSIS-style struct-member access (--cmsis-stubs)" \
         ./target/debug/mununu codesign extract-c \
             "$DIR/example_8_cmsis_struct_access.c" \
             --register-map "$REGISTER_MAP" \
             --synthesize-automaton \
             --cmsis-stubs \
-            --include "$L8_TMP"
+            --include "$L8_TMP" | sed "s|$L8_TMP|<tmp>|g"
 
     rm -rf "$L8_TMP"
 

@@ -836,11 +836,7 @@ fn emit_game_formulas(
             parts.push(format!("({})", guarantee_parts.join(" && ")));
         }
 
-        let body = if parts.len() == 1 {
-            parts.pop().unwrap()
-        } else {
-            parts.join(" || ")
-        };
+        let body = parts.join(" || ");
 
         w.write_line(&format!("body = {body};"));
         w.deindent();

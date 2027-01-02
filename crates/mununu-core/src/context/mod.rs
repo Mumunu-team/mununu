@@ -781,7 +781,7 @@ impl Context {
         // labels, checked on the plant composed with it (mununu#1420).
         let game_core = if effective_mode == ControllerMode::ParityGame {
             use crate::mu_calculus::parity_game::{Player, Position, build_parity_game, solve};
-            let game = build_parity_game(formula, clts, env);
+            let game = build_parity_game(formula, clts, env)?;
             let solution = solve(&game);
             // The plant's initial states the controller wins the game from.
             let won: Vec<StateId<DefaultStateIdx>> = clts

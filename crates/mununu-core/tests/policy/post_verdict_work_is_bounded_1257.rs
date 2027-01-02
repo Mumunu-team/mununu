@@ -59,6 +59,8 @@ const NO_SEARCH_PATHS: &[&str] = &[
     // once per tie when something stops; each pass loses a bit, so the passes are at most the
     // register bits; no engine.
     "btor2::stopped_by_ties::",
+    // mununu#1487 — a copy of the model text with every clock's tick held at one; no engine.
+    "btor2::tick_model::every_clock_ticking",
     "btor2::parser::",
     // The breadcrumb of a run: one line per row, appended to a file.
     "partial_json::Breadcrumb::",
@@ -129,6 +131,7 @@ const PASSES: &[(&str, Time)] = &[
     ("fill_pinned", Time::NoSearch),
     // mununu#1539 — one walk over the lines of the model per row that holds.
     ("note_reached_under_faults", Time::NoSearch),
+    ("keep_trace_model", Time::NoSearch),
     (
         "check_antecedent_vacuity",
         Time::Through(&["check_antecedent_vacuity_within"]),

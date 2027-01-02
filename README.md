@@ -299,7 +299,7 @@ Source layout — a Cargo workspace (Edition 2024) of three crates:
 crates/
 ├── mununu-core/     # lib: verification engine, adapters, composition, IR, shared types
 ├── mununu-cli/      # bin: `mununu` — CLI + HTTP API server (main.rs, loader.rs)
-└── mununu-extract/  # bin: `mununu-extract` — tree-sitter / LLVM / CIRCT AST extraction
+└── mununu-extract/  # bin: `mununu-extract` — tree-sitter AST extraction
 ```
 
 Inside `mununu-core/src/`:

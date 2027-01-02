@@ -398,6 +398,7 @@ pub(super) fn parity_core(
     initial: &[PlantState],
 ) -> Core {
     let formula = &game.formula;
+    let names = &game.guard_names;
     let wins = |p: usize| solution.winner.get(p) == Some(&Player::Eve);
     // The step positions the strategy has open once the positions `seeds` are entered.
     let open = |seeds: Vec<usize>| -> Vec<usize> {
@@ -515,7 +516,7 @@ pub(super) fn parity_core(
         // must not keep for nothing: those the step lets it choose, and those outside the
         // filters of the step with an outcome that is not won.
         let choice_of = |guard: &Guard, target: NodeId| -> (Choice, HashSet<Vec<usize>>) {
-            let choice = Choice::at(on, guard, plant);
+            let choice = Choice::at(on, guard, plant, names);
             let offered = |key: &Vec<usize>| choice.labels.iter().any(|(k, _)| k == key);
             let ranges = outgoing
                 .iter()
@@ -523,7 +524,7 @@ pub(super) fn parity_core(
                 .map(|t| (t, t.label_key()))
                 .filter(|(t, key)| {
                     offered(key)
-                        || move_passes_the_filters(t, guard, plant)
+                        || move_passes_the_filters(t, guard, plant, names).1
                         || !position_of(t.target(), target).is_some_and(&wins)
                 })
                 .map(|(_, key)| key)
@@ -551,7 +552,8 @@ pub(super) fn parity_core(
                 let lands: Vec<usize> = outgoing
                     .iter()
                     .filter(|t| {
-                        t.is_controllable(plant) && move_passes_the_filters(t, guard, plant)
+                        t.is_controllable(plant)
+                            && move_passes_the_filters(t, guard, plant, names).1
                     })
                     .filter_map(|t| position_of(t.target(), *target))
                     .collect();
@@ -649,7 +651,7 @@ pub(super) fn parity_core(
             let in_guard: Vec<usize> = outgoing
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| guard_matches_labels_and_vars(on, t, guard, plant))
+                .filter(|(_, t)| guard_matches_labels_and_vars(on, t, guard, plant, names))
                 .map(|(i, _)| i)
                 .collect();
             let is_controllable =

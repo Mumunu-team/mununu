@@ -149,7 +149,19 @@ design-selection criterion for a *meaningful* self-contained recoverability chec
 
 ## Provenance
 
-Authored in this repository (clean-room, under the repo's license) specifically as a public
-reproducer. It is a minimal analog of the same property class mununu decides on real compute cores
-(crypto round-FSMs, DSP pipelines) — those measurements live in the project's private benchmark
+`compute_engine.sv` and `compute_engine_faulty.sv` were authored in this repository (clean-room, under
+the repo's license) specifically as a public reproducer. The other four files are derived works of
+OpenTitan RTL (lowRISC/opentitan `558921ccc8ae`, Apache-2.0, Copyright lowRISC contributors (OpenTitan
+project)); each header names the upstream file and the changes, and
+[`THIRD_PARTY.md`](../../THIRD_PARTY.md) lists the directory.
+
+| file | extracted from |
+|---|---|
+| `csrng_main_sm_fsm.sv` | `hw/ip/csrng/rtl/csrng_main_sm.sv` |
+| `edn_boot_sm.sv` | `hw/ip/edn/rtl/edn_main_sm.sv` |
+| `otbn_start_stop_fsm.sv` | `hw/ip/otbn/rtl/otbn_start_stop_control.sv` |
+| `rom_ctrl_fsm.sv` | `hw/ip/rom_ctrl/rtl/rom_ctrl_fsm.sv` |
+
+The compute-engine pair is a minimal analog of the same property class mununu decides on real
+compute cores (crypto round-FSMs, DSP pipelines) — those measurements live in the project's private benchmark
 ledger; this example is the runnable demonstration of the capability.

@@ -78,6 +78,7 @@ use boolector::{BV, Btor, SolverResult};
 use crate::adapter::btor2::ast::{Btor2File, ConstValue, Nid, Node, Op, Operand, Sort};
 use crate::adapter::btor2::cex_value::CexValue;
 use crate::adapter::btor2::native_bmc::{BmcOutcome, BmcTrace};
+use crate::adapter::btor2::parser;
 
 /// Portfolio-facing depth cap — well above [`super::native_bmc::DEFAULT_MAX_K`] so a
 /// *deep* counterexample (e.g. HWMCC `krebs.3` at depth 75) is caught, with the wall
@@ -147,6 +148,9 @@ struct Maps {
     constraint_ops: Vec<Operand>,
     /// `state-nid → next-value operand`.
     state_next: HashMap<Nid, Operand>,
+    /// The cells' names ([`parser::collect_symbols`]): a register yosys names through an alias
+    /// is listed under that name, as in every other path producer (mununu#1459).
+    symbols: HashMap<Nid, String>,
 }
 
 fn build_maps(file: &Btor2File) -> Result<Maps, BoolectorError> {
@@ -182,6 +186,7 @@ fn build_maps(file: &Btor2File) -> Result<Maps, BoolectorError> {
         init_pairs,
         constraint_ops,
         state_next,
+        symbols: parser::collect_symbols(file),
     })
 }
 
@@ -317,9 +322,10 @@ fn build_frame(
             }
             Node::Input { sort, symbol } => {
                 let bv = BV::new(btor.clone(), width_of(sort)?, None);
-                if let Some(s) = symbol {
-                    named_inputs.push((s.clone(), bv.clone()));
-                }
+                named_inputs.push((
+                    parser::path_cell_name(&maps.symbols, nid, symbol, false),
+                    bv.clone(),
+                ));
                 env.insert(nid, bv);
             }
             Node::State { sort, symbol } => {
@@ -339,9 +345,10 @@ fn build_frame(
                             .ok_or(BoolectorError::MissingOperand)?,
                     },
                 };
-                if let Some(s) = symbol {
-                    named_states.push((s.clone(), bv.clone()));
-                }
+                named_states.push((
+                    parser::path_cell_name(&maps.symbols, nid, symbol, true),
+                    bv.clone(),
+                ));
                 env.insert(nid, bv);
             }
             Node::Op { op, args, .. } => {
@@ -496,7 +503,9 @@ pub fn bmc_bad_reachable_boolector(
                     .find(|&j| bad_per_frame[j].get_a_solution().as_bool() == Some(true))
                     .unwrap_or(k);
                 let states = (0..=depth).map(|j| eval_named(&named_states[j])).collect();
-                let inputs = (0..depth).map(|j| eval_named(&named_inputs[j])).collect();
+                // mununu#1459 — the last frame's inputs too: they are what `bad` read there
+                // (`BmcTrace::inputs`), and a signal at the failing cycle needs them.
+                let inputs = (0..=depth).map(|j| eval_named(&named_inputs[j])).collect();
                 return Ok((
                     BmcOutcome::Violated {
                         depth: depth as u32,
@@ -652,7 +661,8 @@ mod tests {
             ],
             "the extracted trace must be the concrete 0→3 counting path"
         );
-        assert_eq!(trace.inputs.len(), 3);
+        // One input frame per state, the failing cycle's included, as native BMC gives them.
+        assert_eq!(trace.inputs.len(), 4);
         assert!(trace.inputs.iter().all(Vec::is_empty));
     }
 

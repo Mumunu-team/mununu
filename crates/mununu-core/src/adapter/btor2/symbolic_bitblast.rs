@@ -120,6 +120,7 @@ use crate::adapter::btor2::term_backend::{BvTermBackend, WalkError, walk_design}
 // R-F5.4.1 — the symbolic mu-calculus evaluator reuses the (must, may) `TritBdd`
 // pair + the crate `Trit` verdict; the mu-calculus `Node` is aliased to avoid a
 // clash with the BTOR2 `Node` above.
+use crate::mu_calculus::evaluator::{AS_AN_ATOM, IN_A_GUARD, unknown_state_predicate};
 use crate::mu_calculus::symbolic::TritBdd;
 use crate::mu_calculus::trit::Trit;
 use crate::mu_calculus::{Control, Formula, FormulaVarId, Guard, ModalKind, Node as MuNode};
@@ -2059,10 +2060,9 @@ impl AbstractRelation {
     /// `to_next` image (next). Mirrors [`crate::mu_calculus::symbolic`]'s
     /// `SymbolicKmts::guarded_relations` on this relation's cube frame.
     ///
-    /// A required predicate absent from `names` (not part of the cube's
-    /// abstraction) contributes `⊥` (no cube matches → the modal is vacuous
-    /// there), exactly as the explicit `guard_matches` filter; a forbidden
-    /// absent predicate is vacuously satisfied (no constraint, since `¬⊥ = ⊤`).
+    /// A predicate absent from `names` is refused, as the explicit evaluator refuses it: a
+    /// guard over it used to keep no cube (or all of them), and a box under it held
+    /// (mununu#1507).
     ///
     /// Label / controllability / step-bounded guards are NOT handled here —
     /// they are rejected up front in [`Self::eval_node`] as out-of-fragment
@@ -2074,27 +2074,26 @@ impl AbstractRelation {
         names: &HashMap<&str, usize>,
         r_must: &BDDFunction,
     ) -> Result<(BDDFunction, BDDFunction), String> {
-        // `present[i]` if the predicate is in the cube's set; `ff` otherwise
-        // (a required-but-absent predicate makes the guard vacuous; a
-        // forbidden-but-absent one is vacuously satisfied since `¬ff = tt`).
-        let pred_set = |name: &str| -> BDDFunction {
+        let pred_set = |name: &str| -> Result<BDDFunction, String> {
             match names.get(name) {
-                Some(&i) => self.present[i].clone(),
-                None => self.ff.clone(),
+                Some(&i) => Ok(self.present[i].clone()),
+                None => Err(
+                    unknown_state_predicate(IN_A_GUARD, name, names.keys().copied()).to_string(),
+                ),
             }
         };
         let mut c = self.tt.clone();
         for v in &guard.current.required {
-            c = oom(c.and(&pred_set(v)))?;
+            c = oom(c.and(&pred_set(v)?))?;
         }
         for v in &guard.current.forbidden {
-            c = oom(c.and(&oom(pred_set(v).not())?))?;
+            c = oom(c.and(&oom(pred_set(v)?.not())?))?;
         }
         for v in &guard.next.required {
-            c = oom(c.and(&self.to_next(&pred_set(v))?))?;
+            c = oom(c.and(&self.to_next(&pred_set(v)?)?))?;
         }
         for v in &guard.next.forbidden {
-            c = oom(c.and(&self.to_next(&oom(pred_set(v).not())?)?))?;
+            c = oom(c.and(&self.to_next(&oom(pred_set(v)?.not())?)?))?;
         }
         Ok((oom(self.r_may.and(&c))?, oom(r_must.and(&c))?))
     }
@@ -2145,7 +2144,12 @@ impl AbstractRelation {
                 // The AP's characteristic set is the present predicate var; the
                 // cube valuation is definite (Sharp), so must = may = p_i.
                 Some(&i) => TritBdd::from_parts(self.present[i].clone(), self.present[i].clone()),
-                None => self.tb_bot(),
+                None => {
+                    return Err(
+                        unknown_state_predicate(AS_AN_ATOM, name, names.keys().copied())
+                            .to_string(),
+                    );
+                }
             },
             MuNode::Variable(v) => bindings.get(v).cloned().ok_or_else(|| {
                 crate::adapter::owner::mununu_defect(&format!(
@@ -5183,12 +5187,12 @@ impl ExactModel {
         Ok(match f.node(id) {
             MuNode::True => self.restrict(self.tt.clone())?,
             MuNode::False => self.ff.clone(),
-            MuNode::Predicate(name) => self.restrict(
-                atoms
-                    .get(name.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| self.ff.clone()),
-            )?,
+            MuNode::Predicate(name) => {
+                let states = atoms.get(name.as_str()).cloned().ok_or_else(|| {
+                    unknown_state_predicate(AS_AN_ATOM, name, atoms.keys().copied()).to_string()
+                })?;
+                self.restrict(states)?
+            }
             MuNode::Variable(v) => bindings.get(v).cloned().ok_or_else(|| {
                 crate::adapter::owner::mununu_defect(&format!(
                     "formula variable #{} is unbound in the exact engine's evaluator",
@@ -14963,26 +14967,14 @@ mod tests {
             .map(|j| b.state_id_or_insert(format!("c{j}")).unwrap())
             .collect();
         for (j, &ci) in feasible.iter().enumerate() {
-            let mut set_vars: Vec<&str> = Vec::new();
             for (i, nm) in names.iter().enumerate() {
-                let held = (ci >> i) & 1 == 1;
-                let v = if held {
+                let v = if (ci >> i) & 1 == 1 {
                     Tristate::KleeneT
                 } else {
                     Tristate::KleeneF
                 };
                 b.with_3valued_predicate(ids[j], *nm, v);
-                if held {
-                    set_vars.push(*nm);
-                }
             }
-            // R-F5.5c — also populate the 2-valued state-variable bitset. The cube
-            // AP labels are definite (KleeneT/KleeneF), so this is consistent with
-            // the 3-valued map above and a no-op for the unguarded fragment. It is
-            // required for guarded modalities: `evaluate_tri`'s `GuardPartitions`
-            // reads `state_variable_bitset` (not `state_3valued_predicates`) when
-            // matching `req_cur`/`forb_cur`/`req_next`/`forb_next`.
-            b.with_variables_for_state(ids[j], set_vars);
         }
         for (j, &ci) in feasible.iter().enumerate() {
             for (l, &cj) in feasible.iter().enumerate() {
@@ -15117,7 +15109,7 @@ mod tests {
             "[ req_cur = {p} ] q",
             "< req_cur = {q} > p",
             // combined next guards (require q, forbid p in the target)
-            "[ req_next = {q}, forb_next = {p} ] p",
+            "[ (req_next = {q}, forb_next = {p}) ] p",
             // guarded modality inside a fixpoint
             "nu X. p and [ req_next = {q} ] X",
             "mu X. q or < req_next = {p} > X",

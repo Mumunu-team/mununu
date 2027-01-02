@@ -43,12 +43,17 @@ pub enum EncodeError {
         )
     )]
     UnsupportedOperator { nid: i64, op_name: &'static str },
-    /// The theory is chosen inside mununu from the design's sorts, so an array sort reaching the
-    /// bit-vector-only theory is ours.
+    /// A memory met by a query that takes bit-vectors only. Most callers — the refinement
+    /// queries, the abstract IC3 engine, the interpolation member, the predicate image — pose
+    /// their queries over bit-vectors whatever the design holds ([`encode_design`]), so this is
+    /// a construct they do not carry, not a defect. The text used to say the theory had been
+    /// chosen from the design's sorts and to ask for a report, which was true of the bounded
+    /// model checker only (mununu#1227).
     #[error(
         "{}",
-        crate::adapter::owner::mununu_defect(
-            &format!("BTOR2 NID {}: array sort encoded under the bit-vector-only theory", .nid)
+        crate::adapter::owner::mununu_limitation(
+            &format!("BTOR2 NID {}: a memory (array sort) in a query that takes bit-vectors only", .nid),
+            None,
         )
     )]
     ArraySortUnsupportedInBvOnly { nid: i64 },
@@ -1436,6 +1441,18 @@ impl crate::adapter::btor2::term_backend::BvTermBackend for Z3Backend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mununu#1227 — a memory in a query that takes bit-vectors only is a construct the query
+    /// does not carry: the text says so and asks for no report. It used to call it a defect.
+    #[test]
+    fn x1227_a_memory_in_a_bit_vector_query_is_a_limitation_not_a_defect() {
+        let text = EncodeError::ArraySortUnsupportedInBvOnly { nid: 7 }.to_string();
+        assert!(
+            text.contains("NID 7") && text.contains("a mununu limitation"),
+            "{text}"
+        );
+        assert!(!text.contains("please report"), "{text}");
+    }
 
     /// mununu#1228 — an encoder error states the fact and says nothing about what runs next:
     /// the refinement queries, the abstract IC3 engine, the interpolation member and native BMC

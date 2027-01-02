@@ -26,6 +26,7 @@ use crate::adapter::btor2::held_in_reset::{
 };
 use crate::adapter::btor2::parser;
 use crate::adapter::btor2::ternary::{BX, Sim, State, Word, known};
+use crate::adapter::btor2::tick_model::{TickClock, every_clock_ticking};
 use crate::adapter::slang::verify_auto::{NoteLevel, VerificationNote};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -231,22 +232,52 @@ impl StoppedByTies {
         })
     }
 
+    /// [`Self::of`] on a model with one free tick per clock of `clocks` (mununu#1487; with none
+    /// it is [`Self::of`]). A register that never moves does not with the ticks free; one that
+    /// stops *from some cycle on* does so once its clock has ticked, which a free tick never
+    /// has to, so those are read with every clock ticking.
+    // SOUNDNESS: as [`Self::of`], the readers only withhold a strict `holds`. With every clock
+    // ticking the simulation covers the runs in which the clocks tick together: a register
+    // stopped there and moving under another order of the ticks is reported, which withholds.
+    // Test: `x1487_a_tie_is_read_on_a_model_with_a_tick_per_clock`.
+    pub fn of_ticked(
+        tied_btor2: &str,
+        declared: &[String],
+        assumed: &[ImpliedTie],
+        clocks: &[TickClock],
+    ) -> Option<Self> {
+        let free = Self::of(tied_btor2, declared, assumed);
+        if clocks.is_empty() {
+            return free;
+        }
+        let mut late = Self::of(&every_clock_ticking(tied_btor2, clocks), declared, assumed);
+        if let Some(late) = &mut late {
+            late.stopped.retain(|_, r| !r.from_the_start);
+        }
+        match (free, late) {
+            (Some(mut free), Some(late)) => {
+                for (nid, register) in late.stopped {
+                    free.stopped.entry(nid).or_insert(register);
+                }
+                Some(free)
+            }
+            (free, late) => free.or(late),
+        }
+    }
+
     /// The ties of `model`, by name, each with its nodes and their widths: every constant that
     /// kept a name, but for the declared resets. An input and its copy for the falling edge
-    /// (mununu#1466) are one tie; the clock level of a design clocked on both edges, which
-    /// is a named constant with no such copy, is none.
+    /// (mununu#1466) are one tie; an input read at one edge only has no copy and is one too.
+    /// The clock level of a design clocked on both edges is a named constant and no tie
+    /// ([`crate::adapter::btor2::both_edges::clock_of`]).
     fn ties(model: &str, declared: &[String]) -> BTreeMap<String, Vec<(Nid, u32)>> {
         let fall = crate::adapter::btor2::both_edges::FALL_SUFFIX;
         let constants = named_constant_lines(model);
-        let copied: HashSet<String> = model
-            .split_whitespace()
-            .filter_map(|word| word.strip_suffix(fall))
-            .map(str::to_string)
-            .collect();
+        let clock = crate::adapter::btor2::both_edges::clock_of(model);
         let mut ties: BTreeMap<String, Vec<(Nid, u32)>> = BTreeMap::new();
         for (nid, (name, width)) in constants {
             let base = name.strip_suffix(fall).unwrap_or(&name).to_string();
-            if declared.contains(&base) || (!copied.is_empty() && !copied.contains(&base)) {
+            if declared.contains(&base) || clock == Some(name.as_str()) {
                 continue;
             }
             ties.entry(base).or_default().push((nid, width));
@@ -824,5 +855,52 @@ mod tests {
         );
         assert_eq!(note.items, ["q", "st"]);
         assert!(stopped_by_ties_note(&[("p_a".to_string(), Vec::new())]).is_none());
+    }
+
+    /// mununu#1510 with mununu#1256 — on a design clocked on both edges, a tie is read whichever
+    /// edge reads the input. What varies: the edges that read it; the other inputs of the model
+    /// that have a copy for the falling edge; and the clock, whose level is a named constant and
+    /// no tie, a register that samples it included.
+    #[test]
+    fn x1510_a_tie_is_read_at_either_edge_of_the_clock() {
+        use crate::adapter::btor2::both_edges::compose_clock_cycle;
+        // `r` is set by `a` at the rising edge, `f` by `b` at the falling one, `t` by `c` at
+        // either, and `s` samples the clock at the rising edge. All start at 0.
+        const PER_EDGE: &str = "1 sort bitvec 1\n2 zero 1\n3 input 1 clk\n4 input 1 a\n\
+            5 input 1 b\n6 input 1 c\n10 state 1 r\n11 init 1 10 2\n12 or 1 10 4\n\
+            13 ite 1 3 10 12\n14 next 1 10 13\n20 state 1 f\n21 init 1 20 2\n22 or 1 20 5\n\
+            23 ite 1 3 22 20\n24 next 1 20 23\n30 state 1 t\n31 init 1 30 2\n32 or 1 30 6\n\
+            33 next 1 30 32\n40 state 1 s\n41 init 1 40 2\n42 or 1 40 3\n43 ite 1 3 40 42\n\
+            44 next 1 40 43\n";
+        let model = compose_clock_cycle(PER_EDGE, "clk")
+            .expect("composes")
+            .btor2;
+        assert_eq!(
+            crate::adapter::btor2::both_edges::clock_of(&model),
+            Some("clk")
+        );
+        assert_eq!(crate::adapter::btor2::both_edges::clock_of(PER_EDGE), None);
+        for (register, pins, by) in [
+            ("r", vec![("a", 0)], Some("a=0")),
+            ("f", vec![("b", 0)], Some("b=0")),
+            ("t", vec![("c", 0)], Some("c=0")),
+            ("r", vec![("c", 0)], None),
+            ("t", vec![("a", 0), ("b", 0)], None),
+            // It never moves, and no tie of the user is why.
+            ("s", vec![("a", 0)], None),
+        ] {
+            let found: Vec<(String, Vec<String>)> =
+                StoppedByTies::of(&pinned(&model, &pins), &[], &[])
+                    .map(|s| s.read_by(&[register.to_string()]))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (r.name, r.by))
+                    .collect();
+            let want: Vec<(String, Vec<String>)> = by
+                .map(|by| (register.to_string(), vec![by.to_string()]))
+                .into_iter()
+                .collect();
+            assert_eq!(found, want, "`{register}` under {pins:?}\n{model}");
+        }
     }
 }
