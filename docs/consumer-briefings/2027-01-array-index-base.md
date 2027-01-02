@@ -33,7 +33,7 @@
 - **Class:** `array-index-base` in [`docs/defect-classes.md`](../defect-classes.md).
 - **Tests:** `x1554_the_initial_words_of_an_array_are_where_the_design_reads_them`, and in the image `e2e_x1554_a_table_that_does_not_start_at_zero_is_read_at_its_own_indices`.
 - **Measured:** 33 designs (eleven ranges, three ways to load the table), two assertions per word: the right value holds and its negation is violated, on every word.
-- **Image-sweep:** <sweep>
+- **Image-sweep:** 164 passed, 0 failed, 0 CRASHED, on 207e41d3
 
 ## Not covered here
 
