@@ -3050,16 +3050,30 @@ impl From<&crate::adapter::slang::verify_auto::AutoVerifyReport> for SvVerifyAut
                     }
                 }),
                 memory_range: report.diagnostics.memory_range.as_ref().map(|g| {
+                    // Every field is named, so a new one does not compile until the view has it.
+                    let crate::adapter::btor2::memory_range::MemoryRangeGuards {
+                        memories,
+                        guarded,
+                        guarded_names,
+                        exact,
+                        reads,
+                        writes,
+                        free_bits,
+                        unmatched,
+                        unread,
+                        initial_words_unread,
+                    } = g.clone();
                     MemoryRangeGuardsView {
-                        memories: g.memories,
-                        guarded: g.guarded,
-                        guarded_names: g.guarded_names.clone(),
-                        exact: g.exact,
-                        reads: g.reads,
-                        writes: g.writes,
-                        free_bits: g.free_bits,
-                        unmatched: g.unmatched.clone(),
-                        unread: g.unread.clone(),
+                        memories,
+                        guarded,
+                        guarded_names,
+                        exact,
+                        reads,
+                        writes,
+                        free_bits,
+                        unmatched,
+                        unread,
+                        initial_words_unread,
                     }
                 }),
                 merged_clock_domains: report.diagnostics.merged_clock_domains.clone(),
@@ -3429,6 +3443,10 @@ pub struct MemoryRangeGuardsView {
     /// first index is negative), each with the reason: left as storage past their end.
     #[serde(default)]
     pub unread: Vec<String>,
+    /// Memories whose range does not start at 0 and whose initial contents the pass could not
+    /// read, each with the reason (mununu#1554). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_words_unread: Vec<String>,
 }
 
 /// One fault site of the posture (`diagnostics.fault_sites[]`).

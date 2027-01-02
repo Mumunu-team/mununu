@@ -19528,6 +19528,7 @@ module uart_tx(); endmodule"#;
                     free_bits: 16,
                     unmatched: Vec::new(),
                     unread: Vec::new(),
+                    initial_words_unread: Vec::new(),
                 }),
                 ..Default::default()
             },

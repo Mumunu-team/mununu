@@ -435,6 +435,13 @@
           },
           "type": "array"
         },
+        "initial_words_unread": {
+          "description": "Memories whose range does not start at 0 and whose initial contents the pass could not read, each with the reason (mununu#1554). Left out when empty.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "memories": {
           "description": "Memories the lift described.",
           "format": "uint",

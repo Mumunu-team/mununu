@@ -12877,6 +12877,86 @@ end
         }
     }
 
+    /// mununu#1554 — the contents an `initial` block gives an unpacked array are where the design
+    /// reads them, whatever index the array starts at: the word of index `i` is at address `i`
+    /// modulo the array's slots, the truncation its ports have. Before, `write_btor` wrote word
+    /// `k` at address `k`, so every array that does not start at 0 was off by its first index.
+    /// yosys gated → the tool-required tier.
+    #[test]
+    fn x1554_the_initial_words_of_an_array_are_where_the_design_reads_them() {
+        if !yosys_available() {
+            eprintln!("skipping: yosys not on PATH");
+            return;
+        }
+        // `(range, first index, words, slots of the lifted array)`.
+        let ranges: [(&str, i128, i128, i128); 10] = [
+            ("[0:3]", 0, 4, 4),
+            ("[1:4]", 1, 4, 4),
+            ("[4:1]", 1, 4, 4),
+            ("[1:8]", 1, 8, 8),
+            ("[8:1]", 1, 8, 8),
+            ("[2:9]", 2, 8, 8),
+            ("[4:7]", 4, 4, 4),
+            ("[5:9]", 5, 5, 8),
+            ("[1:12]", 1, 12, 16),
+            ("[-4:8]", -4, 13, 16),
+        ];
+        let word = |i: i128| ((i + 8) * 7 % 64) as u128;
+        for frontend in x1303_frontends() {
+            let label = frontend.lift_label();
+            for (range, first, words, slots) in ranges {
+                let indices = first..first + words;
+                let descending = range == "[4:1]" || range == "[8:1]";
+                let each: String = indices
+                    .clone()
+                    .map(|i| format!("m[{i}] = 6'd{}; ", word(i)))
+                    .collect();
+                let mut literal: Vec<String> =
+                    indices.clone().map(|i| format!("6'd{}", word(i))).collect();
+                if descending {
+                    literal.reverse();
+                }
+                let loads = [
+                    (
+                        "a loop",
+                        format!(
+                            "for (int i = {first}; i < {}; i++) m[i] = 6'((i + 8) * 7);",
+                            first + words
+                        ),
+                    ),
+                    ("one assignment per word", each),
+                    (
+                        "an assignment pattern",
+                        format!("m = '{{{}}};", literal.join(", ")),
+                    ),
+                ];
+                for (how, load) in loads {
+                    let src = format!(
+                        "module t(input logic clk, input int a, output logic [5:0] q);\n  \
+                         logic [5:0] m {range};\n  initial begin {load} end\n  \
+                         assign q = m[a];\nendmodule\n"
+                    );
+                    let yopts = YosysOptions {
+                        top: Some("t".to_string()),
+                        frontend,
+                        ..Default::default()
+                    };
+                    let lifted = sv_to_btor2_with_blackboxes(&src, &yopts)
+                        .unwrap_or_else(|e| panic!("{range}, {how} ({label}): {}", e.message));
+                    let mut got =
+                        crate::adapter::btor2::memory_range::initial_words_of(&lifted.btor2, "m");
+                    got.sort_unstable();
+                    let mut expected: Vec<(u128, u128)> = indices
+                        .clone()
+                        .map(|i| (i.rem_euclid(slots) as u128, word(i)))
+                        .collect();
+                    expected.sort_unstable();
+                    assert_eq!(got, expected, "{range}, {how} ({label}):\n{}", lifted.btor2);
+                }
+            }
+        }
+    }
+
     /// mununu#1338 review, B1 — the top shell keeps its instances' modules in the design (no
     /// `flatten`), and an instance's memory can carry the top's own name: here the top's `mem` is
     /// 16 words on a 4-bit index (exact) and the instance's `mem` 13. The dump is of the top
